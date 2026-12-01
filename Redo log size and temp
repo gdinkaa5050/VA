@@ -413,3 +413,108 @@ FROM dba_temp_files;
       fill the storage and stop the database. Proposing a separate CR to
       shrink TEMP and cap its growth.
    3. Enhanced Monitoring is disabled. Recommend enabling it.             */
+
+
+
+
+
+
+/* =====================================================================
+   SIZING TEMP FOR SHRINK + CAP (based on real workload)
+   ---------------------------------------------------------------------
+   WHY: TEMP is used by sorts, hash joins, GROUP BY, index builds and
+   global temporary tables. Size it for the PEAK, not the average, and the
+   peak usually comes at month-end (ETL) or during index rebuilds.
+   SIZING RULE:
+     KEEP (shrink to)  = the highest peak seen, including a month-end
+     MAXSIZE (cap)     = 1.5-2x that peak, AND small enough that
+                         FreeStorageSpace can't fall below 15% (~850 GiB)
+                         even if TEMP hits its cap
+   ===================================================================== */
+
+-- 1. Peak TEMP use since the last instance restart (no licence needed)
+--    Only meaningful if the instance has been up through a month-end.
+SELECT s.tablespace_name,
+       ROUND(s.max_used_blocks * t.block_size / 1073741824, 1) peak_used_gb,
+       ROUND(s.total_blocks    * t.block_size / 1073741824, 1) current_size_gb,
+       (SELECT TO_CHAR(startup_time,'YYYY-MM-DD') FROM v$instance) since_startup
+FROM v$sort_segment s
+JOIN dba_tablespaces t ON t.tablespace_name = s.tablespace_name;
+
+-- 2. Which SQL used the most TEMP (still in the shared pool)
+--    Tells you whether the peak was normal workload or one bad query.
+SELECT w.sql_id, ROUND(MAX(w.max_tempseg_size)/1073741824,2) max_temp_gb,
+       MAX(w.operation_type) operation, MAX(q.parsing_schema_name) schema_name,
+       SUBSTR(MAX(q.sql_text),1,100) sql_text
+FROM v$sql_workarea w
+LEFT JOIN v$sqlarea q ON q.sql_id = w.sql_id
+WHERE w.max_tempseg_size IS NOT NULL
+GROUP BY w.sql_id
+ORDER BY max_temp_gb DESC FETCH FIRST 15 ROWS ONLY;
+
+-- 3. TEMP use right now (run during the ETL and at busy times)
+SELECT s.username, s.sid, s.machine, u.sql_id, u.segtype,
+       ROUND(u.blocks * t.block_size / 1073741824, 2) temp_gb
+FROM v$tempseg_usage u
+JOIN v$session s ON s.saddr = u.session_addr
+JOIN dba_tablespaces t ON t.tablespace_name = u.tablespace
+ORDER BY u.blocks DESC;
+
+/* 4. WHEN did TEMP grow to 3 TB? (CloudWatch keeps hourly data ~15 months)
+      RDS console > Monitoring > FreeStorageSpace > range 1 year.
+      Look for a sudden drop of about 3 TB. That date is when TEMP grew.
+      Match it to a release, data load, index rebuild or incident.
+      A one-time event means you can shrink far below 3 TB safely.        */
+
+/* 5. TRACK for one full month, including month-end. Snapshot every
+      5 minutes. Run once as master/DBA. CHANGES DATA (creates a table + job). */
+CREATE TABLE dba_mon.temp_usage_hist (
+  snap_time   DATE,
+  used_gb     NUMBER,
+  top_sql_id  VARCHAR2(13),
+  top_user    VARCHAR2(128),
+  top_sql_gb  NUMBER);
+
+BEGIN
+  DBMS_SCHEDULER.CREATE_JOB(
+    job_name        => 'DBA_MON.SNAP_TEMP_USAGE',
+    job_type        => 'PLSQL_BLOCK',
+    job_action      => q'[
+      INSERT INTO dba_mon.temp_usage_hist
+      SELECT SYSDATE,
+             NVL(ROUND(SUM(u.blocks*8192)/1073741824,2),0),
+             MAX(u.sql_id)   KEEP (DENSE_RANK LAST ORDER BY u.blocks),
+             MAX(s.username) KEEP (DENSE_RANK LAST ORDER BY u.blocks),
+             ROUND(MAX(u.blocks)*8192/1073741824,2)
+      FROM v$tempseg_usage u LEFT JOIN v$session s ON s.saddr = u.session_addr;
+      DELETE FROM dba_mon.temp_usage_hist WHERE snap_time < SYSDATE - 400;
+      COMMIT;]',
+    repeat_interval => 'FREQ=MINUTELY;INTERVAL=5',
+    enabled         => TRUE);
+END;
+/
+-- (If DBA_MON doesn't exist yet, create it first:
+--  CREATE USER dba_mon NO AUTHENTICATION QUOTA 1G ON users;
+--  then grant SELECT on V_$TEMPSEG_USAGE and V_$SESSION with
+--  rdsadmin.rdsadmin_util.grant_sys_object.)
+
+-- 6. After a month: daily peak, then pick KEEP and MAXSIZE
+SELECT TRUNC(snap_time) day, MAX(used_gb) peak_gb,
+       MAX(top_sql_id) KEEP (DENSE_RANK LAST ORDER BY used_gb) peak_sql_id,
+       MAX(top_user)   KEEP (DENSE_RANK LAST ORDER BY used_gb) peak_user
+FROM dba_mon.temp_usage_hist
+GROUP BY TRUNC(snap_time) ORDER BY 1;
+
+/* 7. DECIDE (example: month-end peak = 150 GB)
+      KEEP     = 150-200 GB     -> ALTER TABLESPACE temp SHRINK SPACE KEEP 200G;
+      MAXSIZE  = 300-400 GB     -> ALTER DATABASE TEMPFILE '<file>' AUTOEXTEND ON MAXSIZE 400G;
+      Check: 1,268 GiB free now + ~2,950 GiB reclaimed = ~4,200 GiB free.
+             A 400 GB cap can never push free storage below 15%.  -> SAFE
+      If a query later hits the cap, it fails with ORA-01652 (only that
+      query) instead of filling storage and stopping the whole database.
+      Use query 2 to tune that query.
+
+   SAFE INTERIM OPTION (if you don't want to wait a month):
+      Shrink now to a generous size, e.g. KEEP 500G with MAXSIZE 1000G.
+      That already removes the 32 TB runaway risk. Tighten after a month
+      of data.                                                             */
