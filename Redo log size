@@ -181,3 +181,71 @@ ORDER BY f.line_no;
    as Dec 1, the stall repeats every month-end ETL. Write:
    "Checkpoint not complete confirmed on Nov 1 and Dec 1 during the monthly
     ETL. Recurring issue. Redo resize to 6 x 1 GB recommended." */
+
+
+
+/* =====================================================================
+   STORAGE CHECK BEFORE REDO RESIZE (4 x 128 MB  ->  6 x 1 GB)
+   ---------------------------------------------------------------------
+   WHY: On RDS, datafiles, temp, online redo, archived logs and trace
+   files all share the instance's allocated storage. If storage fills up,
+   the database stops. We need room for:
+     - New online redo: about +5.5 GB (6 GB new - 0.5 GB removed)
+     - Archived logs during ETL: about 4.4 GB in 2 hrs, kept on disk for
+       "archivelog retention hours" (check the value below)
+     - A safety margin: keep at least 15-20% free after the change
+   RULE: Proceed if FreeStorageSpace - 5.5 GB - ETL archive burst
+         still leaves 15% or more free.
+   ===================================================================== */
+
+-- 1. How space is used inside the database (GB)
+SELECT (SELECT ROUND(SUM(bytes)/1073741824,1) FROM dba_data_files)         datafiles_gb,
+       (SELECT ROUND(SUM(bytes)/1073741824,1) FROM dba_temp_files)         tempfiles_gb,
+       (SELECT ROUND(SUM(bytes*members)/1073741824,1) FROM v$log)          online_redo_gb,
+       (SELECT ROUND(SUM(blocks*block_size)/1073741824,1) FROM v$archived_log
+         WHERE deleted='NO' AND dest_id=1)                                archlogs_on_disk_gb
+FROM dual;
+
+-- 2. Archivelog retention setting (turn on DBMS Output in your tool first)
+--    Archived logs stay on disk this many hours. More hours = more storage.
+BEGIN rdsadmin.rdsadmin_util.show_configuration; END;
+/
+
+-- 3. Peak archived log on disk during the last ETL (worst case to plan for)
+SELECT ROUND(SUM(blocks*block_size)/1073741824,1) etl_archlog_gb
+FROM v$archived_log
+WHERE dest_id = 1
+  AND first_time BETWEEN TIMESTAMP '2026-12-01 09:00:00' AND TIMESTAMP '2026-12-01 11:00:00';
+
+/* 4. Allocated storage and autoscaling limit (AWS CLI; replace the name and region)
+
+   aws rds describe-db-instances --db-instance-identifier <prod-instance> --region <region> \
+     --query 'DBInstances[0].{AllocatedGB:AllocatedStorage,MaxAutoscaleGB:MaxAllocatedStorage,Type:StorageType}'
+
+   MaxAutoscaleGB empty = storage autoscaling is OFF. Consider turning it on as a safety net.
+
+   5. Current free storage, the lowest point in the last 7 days (GB)
+
+   aws cloudwatch get-metric-statistics --namespace AWS/RDS --metric-name FreeStorageSpace \
+     --dimensions Name=DBInstanceIdentifier,Value=<prod-instance> --region <region> \
+     --statistics Minimum --period 86400 \
+     --start-time $(date -u -d '-7 day' +%FT%TZ) --end-time $(date -u +%FT%TZ) \
+     --query 'sort_by(Datapoints,&Timestamp)[].[Timestamp,Minimum]' --output text \
+     | awk '{printf "%s  %.1f GB free\n", $1, $2/1073741824}'
+
+   Or in the console: RDS > your instance > Monitoring > "Free Storage Space".
+
+   6. THE MATH (fill in and put in the CR)
+      Free now (lowest point, step 5)          = ____ GB
+      minus new redo                           = - 5.5 GB
+      minus ETL archived logs (step 3)         = - ____ GB
+      = Free after change at peak              = ____ GB
+      as % of allocated (step 4)               = ____ %   -> need 15% or more
+
+   If it's under 15%: raise allocated storage, or turn on autoscaling
+   (MaxAllocatedStorage) first, as a separate step in the same CR.
+
+   7. VALIDATE AFTER THE CHANGE
+      - v$log shows 6 x 1024 MB (re-run query 1: online_redo_gb is about 6.0)
+      - FreeStorageSpace dropped by about 5.5 GB, as expected, and is stable
+      - Recheck FreeStorageSpace after the next month-end ETL               */
