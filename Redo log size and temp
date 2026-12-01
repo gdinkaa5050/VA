@@ -313,3 +313,103 @@ GROUP BY TRUNC(first_time) ORDER BY 1;
      2. NEW: TEMP tablespace is 3.1 TB, 2.5x the data size. It likely grew
         from a runaway query or the ETL. Investigating, and will propose a
         shrink with a size cap in a separate CR.                         */
+
+
+
+
+
+
+
+/* =====================================================================
+   REDO RESIZE: STORAGE ASSESSMENT + RECOMMENDATIONS   (prod-oracle, 2026-12-01)
+   =====================================================================
+   CURRENT STORAGE (console / CloudWatch / SQL)
+     Allocated storage      : 5,711 GiB  gp3, 12,000 IOPS, 500 MiBps
+     FreeStorageSpace (min) : ~1,268 GiB  = 22.2% free
+     Datafiles              : 1,239 GiB
+     TEMP tempfile          : 3,157 GiB  autoextend YES, MAX 32,768 GiB, 100% FREE now
+     INTG_TEMP              :     3.7 GiB
+     Online redo            :     0.5 GiB  (4 x 128 MB)
+     Archivelog retention   : 72 hours
+     Redo per day           : normally 1-6 GiB; peak 22.6 GiB on Nov 3;
+                              4.3 GiB in the 2-hour Dec 1 ETL burst
+     Note: the "122 GB archlogs on disk" figure is overstated. The controlfile
+     still lists logs back to Oct 29 as not deleted, but RDS removes them
+     after 72 hours. Real on-disk usage is about the last 3 days (~5-30 GiB).
+
+   REDO RESIZE STORAGE MATH
+     New online redo  (6 x 1 GB - 0.5 GB)        =  +5.5 GiB
+     ETL archived logs kept 72h  (typical)        =  +4.3 GiB
+     Worst case: 3 days at the Nov 3 rate         = up to +30 GiB
+     -------------------------------------------------------------
+     Impact                                       = ~10 GiB (worst ~36 GiB)
+     Free after change                            = ~1,232-1,258 GiB = ~21.6-22%
+     Threshold                                    = 15% minimum  -> PASS
+
+   RECOMMENDATION 1 - REDO (this CR):  6 groups x 1 GB
+     - Fixes "Checkpoint not complete": the log cycle at peak goes from
+       under 5 minutes to about 30 minutes.
+     - Uses under 1% of free storage. No storage increase needed.
+     - 2 GB groups aren't needed: the peak is 2.7 GB/hr, and RDS forces a
+       log switch every 5 minutes anyway.
+
+   RECOMMENDATION 2 - TEMP (separate CR, higher risk than redo):
+     - TEMP holds 3.1 TB and is entirely free right now. It grew once
+       (probably a runaway query or the ETL) and never shrank.
+     - It can autoextend to 32 TB, but there is only 1.27 TB free on the
+       instance. A runaway query could fill the storage completely, and
+       when that happens the database stops.
+     - Fix: shrink TEMP and cap its MAXSIZE at normal peak plus a buffer.
+     - IMPORTANT: shrinking TEMP does NOT reduce the AWS bill. RDS storage
+       can't be shrunk. It gives back about 2.9 TB of headroom, so you
+       won't need to buy more storage for a long time.
+
+   RECOMMENDATION 3 - quick wins:
+     - Enhanced Monitoring is DISABLED. Turn it on (60s) for OS-level
+       CPU, memory and IO.
+     - Performance Insights retention is 465 days. Use it to see the
+       Nov 1, Nov 3 and Dec 1 ETL windows by SQL and user.
+     - Confirm storage autoscaling (MaxAllocatedStorage) is set, as a
+       safety net.
+     - Nov 3 had the biggest redo day (22.6 GB). Check its alert log for
+       "Checkpoint not complete" too. The monthly ETL may follow business
+       days.
+   ===================================================================== */
+
+-- A. Size the TEMP cap: largest TEMP use since the last instance restart
+--    (no extra licence needed). Set MAXSIZE to about 2x this peak.
+SELECT tablespace_name,
+       ROUND(max_used_blocks*8192/1073741824,1) peak_used_gb,
+       ROUND(total_blocks*8192/1073741824,1)    current_size_gb
+FROM v$sort_segment;
+
+-- Instance start time (the peak above covers only this period)
+SELECT TO_CHAR(startup_time,'YYYY-MM-DD HH24:MI') started FROM v$instance;
+
+-- B. Right before the shrink: confirm nothing is using TEMP
+SELECT s.username, s.sid, u.sql_id, ROUND(u.blocks*8192/1073741824,2) temp_gb
+FROM v$tempseg_usage u JOIN v$session s ON s.saddr = u.session_addr
+ORDER BY u.blocks DESC;
+
+/* C. TEMP FIX (separate CR, off-hours, NOT during the ETL)
+      Example uses KEEP 200G and MAXSIZE 500G. Replace them with values
+      from query A (KEEP about the peak, MAXSIZE about 2x the peak).     */
+ALTER TABLESPACE temp SHRINK SPACE KEEP 200G;
+
+ALTER DATABASE TEMPFILE '/rdsdbdata/db/VALERIDB_A/datafile/o1_mf_temp_jtdrwx5d_.tmp'
+  AUTOEXTEND ON MAXSIZE 500G;
+
+-- Validate: size dropped, and the max is capped
+SELECT tablespace_name, ROUND(bytes/1073741824,1) size_gb,
+       ROUND(maxbytes/1073741824,1) max_gb, autoextensible
+FROM dba_temp_files;
+-- Then check CloudWatch: FreeStorageSpace should rise by ~2.9 TB
+
+/* D. FINDINGS FOR TEAM
+   1. Redo resize (6 x 1 GB): storage impact ~10 GB, free stays ~22%.
+      Low risk, proceeding with the CR.
+   2. NEW RISK: TEMP is 3.1 TB (all free) with autoextend up to 32 TB,
+      while only 1.27 TB is free on the instance. One runaway query could
+      fill the storage and stop the database. Proposing a separate CR to
+      shrink TEMP and cap its growth.
+   3. Enhanced Monitoring is disabled. Recommend enabling it.             */
