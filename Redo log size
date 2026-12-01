@@ -115,3 +115,69 @@ ORDER BY 1;
 
    RESULT FOR TEAM: if Nov 1 shows the same spike, write
    "Recurring every month-end ETL; redo resize to 6 x 1 GB recommended." */
+
+
+
+
+/* =====================================================================
+   CONFIRM: When did "Checkpoint not complete" happen on Nov 1?
+   ---------------------------------------------------------------------
+   WHY: The ALERTLOG view only goes back to Nov 24, so Nov 1 can only be
+   read from the daily alert log file. That file returns one TEXT column.
+   Each message line follows a timestamp line (2026-11-01T09:10:09...),
+   so we number the lines and attach the most recent timestamp to each
+   message. That gives the exact time (UTC) of every occurrence.
+   "Thread 1 cannot allocate new log, sequence N" appears just before
+   each one and shows which log sequence was blocked.
+   Replace ORCL with your SID (from the BDUMP file list).
+   ===================================================================== */
+
+-- A. Every occurrence with its timestamp (UTC) and log sequence
+WITH f AS (
+  SELECT ROWNUM line_no, text
+  FROM TABLE(rdsadmin.rds_file_util.read_text_file('BDUMP','alert_ORCL.log.2026-11-01'))
+), t AS (
+  SELECT line_no, text,
+         LAST_VALUE(CASE WHEN REGEXP_LIKE(text,'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}')
+                         THEN REPLACE(SUBSTR(text,1,19),'T',' ') END)
+           IGNORE NULLS OVER (ORDER BY line_no) logged_at_utc
+  FROM f
+)
+SELECT line_no, logged_at_utc, text
+FROM t
+WHERE text LIKE '%Checkpoint not complete%'
+   OR text LIKE '%cannot allocate new log%'
+ORDER BY line_no;
+
+-- B. Summary: how many per hour (compare with Dec 1: 09:00-10:00 UTC)
+WITH f AS (
+  SELECT ROWNUM line_no, text
+  FROM TABLE(rdsadmin.rds_file_util.read_text_file('BDUMP','alert_ORCL.log.2026-11-01'))
+), t AS (
+  SELECT text,
+         LAST_VALUE(CASE WHEN REGEXP_LIKE(text,'^\d{4}-\d{2}-\d{2}T\d{2}')
+                         THEN SUBSTR(text,1,13) END)
+           IGNORE NULLS OVER (ORDER BY line_no) hr
+  FROM f
+)
+SELECT REPLACE(hr,'T',' ')||':00 UTC' hour_utc, COUNT(*) checkpoint_not_complete
+FROM t
+WHERE text LIKE '%Checkpoint not complete%'
+GROUP BY hr ORDER BY hr;
+
+-- C. Full context around the first occurrence (10 lines before and after)
+WITH f AS (
+  SELECT ROWNUM line_no, text
+  FROM TABLE(rdsadmin.rds_file_util.read_text_file('BDUMP','alert_ORCL.log.2026-11-01'))
+), first_hit AS (
+  SELECT MIN(line_no) ln FROM f WHERE text LIKE '%Checkpoint not complete%'
+)
+SELECT f.line_no, f.text
+FROM f, first_hit
+WHERE f.line_no BETWEEN first_hit.ln - 10 AND first_hit.ln + 10
+ORDER BY f.line_no;
+
+/* RESULT FOR TEAM: If B shows the burst in the same early-morning UTC hours
+   as Dec 1, the stall repeats every month-end ETL. Write:
+   "Checkpoint not complete confirmed on Nov 1 and Dec 1 during the monthly
+    ETL. Recurring issue. Redo resize to 6 x 1 GB recommended." */
