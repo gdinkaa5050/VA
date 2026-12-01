@@ -249,3 +249,67 @@ WHERE dest_id = 1
       - v$log shows 6 x 1024 MB (re-run query 1: online_redo_gb is about 6.0)
       - FreeStorageSpace dropped by about 5.5 GB, as expected, and is stable
       - Recheck FreeStorageSpace after the next month-end ETL               */
+
+
+
+/* =====================================================================
+   STORAGE RESULTS SUMMARY + FOLLOW-UP CHECKS
+   ---------------------------------------------------------------------
+   RESULTS SO FAR:
+     archivelog retention hours = 72   (archived logs stay on disk 3 days)
+     datafiles      = 1,239.3 GB
+     tempfiles      = 3,160.9 GB   <-- ABNORMAL: 2.5x the size of the data
+     online redo    =     0.5 GB   (4 x 128 MB)
+     archlogs disk  =   122.1 GB   <-- verify with query C
+     ETL archlogs   =     4.3 GB   (Dec 1, 09:00-11:00 UTC)
+
+   REDO RESIZE STORAGE NEED:
+     +5.5 GB new redo + 4.3 GB ETL archived logs (kept 72h) = about 10 GB.
+     Fine as long as FreeStorageSpace (CloudWatch) leaves 15% or more free.
+   ===================================================================== */
+
+-- A. Temp files: size, how big they can grow, autoextend
+--    A MAXSIZE of 32 GB per file with autoextend on means it can keep growing.
+SELECT tablespace_name, file_name, ROUND(bytes/1073741824,1) size_gb,
+       ROUND(maxbytes/1073741824,1) max_gb, autoextensible
+FROM dba_temp_files ORDER BY bytes DESC;
+
+-- B. Temp actually in use right now vs allocated
+--    Large ALLOCATED with small IN USE = space that can be reclaimed.
+SELECT tablespace_name,
+       ROUND(tablespace_size/1073741824,1) total_gb,
+       ROUND(allocated_space/1073741824,1) allocated_gb,
+       ROUND(free_space/1073741824,1)      free_gb
+FROM dba_temp_free_space;
+
+-- Who is using temp right now (should be small outside the ETL)
+SELECT s.username, s.sid, u.sql_id, ROUND(u.blocks*8192/1073741824,2) temp_gb
+FROM v$tempseg_usage u JOIN v$session s ON s.saddr = u.session_addr
+ORDER BY u.blocks DESC FETCH FIRST 10 ROWS ONLY;
+
+-- C. Archived logs on disk, by day (should only cover the last 72 hours)
+--    Days older than 3 = records that RDS already purged, so the 122 GB
+--    figure is overstated. Big recent days = real redo volume to explain.
+SELECT TO_CHAR(TRUNC(first_time),'YYYY-MM-DD') day, COUNT(*) logs,
+       ROUND(SUM(blocks*block_size)/1073741824,1) gb
+FROM v$archived_log
+WHERE dest_id = 1 AND deleted = 'NO'
+GROUP BY TRUNC(first_time) ORDER BY 1;
+
+/* D. Free storage (still needed for the CR):
+      RDS console > instance > Monitoring > Free Storage Space (lowest in 7 days)
+      RDS console > instance > Configuration > Storage (allocated, max autoscaling)
+
+   E. IF TEMP IS MOSTLY UNUSED (query B), a separate CR can reclaim it.
+      Run it outside the ETL and with no big temp users (query B):
+        ALTER TABLESPACE temp SHRINK SPACE KEEP 100G;
+      then cap its growth so it can't run away again:
+        ALTER DATABASE TEMPFILE '<file_name>' AUTOEXTEND ON MAXSIZE 200G;
+      Size the KEEP and MAXSIZE values from normal peak temp use. Don't
+      shrink while the ETL is running.
+
+   FINDINGS FOR TEAM:
+     1. Redo resize needs about 10 GB of storage: low impact, proceed with CR.
+     2. NEW: TEMP tablespace is 3.1 TB, 2.5x the data size. It likely grew
+        from a runaway query or the ETL. Investigating, and will propose a
+        shrink with a size cap in a separate CR.                         */
