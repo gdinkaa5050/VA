@@ -48,3 +48,70 @@ FROM unified_audit_trail
 WHERE action_name = 'LOGON' AND return_code = 0
   AND event_timestamp BETWEEN TIMESTAMP '2026-12-01 08:30:00 UTC' AND TIMESTAMP '2026-12-01 10:00:00 UTC'
 GROUP BY dbusername, userhost, client_program_name;
+
+
+
+
+/* =====================================================================
+   CHECK: Did "Checkpoint not complete" happen on Nov 1 (last month-end)?
+   ---------------------------------------------------------------------
+   WHY: Dec 1 monthly ETL (09:00-11:00 UTC = 3-5 AM CT) generated about
+   2.7 GB of redo per hour, roughly 50x normal. Our redo logs (4 x 128 MB)
+   filled in under 5 minutes, so Oracle had to wait for checkpoints to
+   finish before reusing a log. Sessions freeze during that wait.
+   If Nov 1 shows the same pattern, it happens every month-end.
+   Fix: resize the redo logs to 6 x 1 GB.
+
+   NOTE: RDS keeps about 30 days of alert log, so Nov 1 may already be gone.
+   Run the steps in order. Alert log times are UTC.
+   ===================================================================== */
+
+-- 1. How far back does the alert log go?
+SELECT MIN(originating_timestamp) oldest_entry FROM alertlog;
+
+-- 2. "Checkpoint not complete" around Nov 1
+SELECT TO_CHAR(originating_timestamp,'YYYY-MM-DD HH24:MI:SS') logged_at, message_text
+FROM alertlog
+WHERE message_text LIKE '%Checkpoint not complete%'
+  AND originating_timestamp BETWEEN TIMESTAMP '2026-10-31 00:00:00' AND TIMESTAMP '2026-11-03 00:00:00'
+ORDER BY originating_timestamp;
+
+-- 3. If step 2 is empty: list the daily alert log files still on the instance
+SELECT filename, mtime FROM TABLE(rdsadmin.rds_file_util.listdir('BDUMP'))
+WHERE filename LIKE 'alert%' ORDER BY mtime;
+
+-- 4. Search the Nov 1 file (replace ORCL with the SID from the file list in step 3)
+SELECT text FROM TABLE(rdsadmin.rds_file_util.read_text_file('BDUMP','alert_ORCL.log.2026-11-01'))
+WHERE text LIKE '%Checkpoint not complete%';
+
+-- 5. Indirect evidence: redo spike on Nov 1
+--    Normal = 12 switches/hr (RDS forces one every 5 min).
+--    40 or more switches/hr = the same ETL burst, so checkpoint stalls are very likely.
+SELECT TO_CHAR(TRUNC(first_time,'HH24'),'MM-DD HH24') hr, COUNT(*) switches,
+       ROUND(SUM(blocks*block_size)/1048576) redo_mb
+FROM v$archived_log
+WHERE dest_id = 1
+  AND first_time BETWEEN DATE '2026-10-31' AND DATE '2026-11-03'
+GROUP BY TRUNC(first_time,'HH24')
+HAVING COUNT(*) > 12
+ORDER BY 1;
+
+-- 6. If step 5 is empty, use log history (switch counts only)
+SELECT TO_CHAR(TRUNC(first_time,'HH24'),'MM-DD HH24') hr, COUNT(*) switches
+FROM v$log_history
+WHERE first_time BETWEEN DATE '2026-10-31' AND DATE '2026-11-03'
+GROUP BY TRUNC(first_time,'HH24')
+HAVING COUNT(*) > 12
+ORDER BY 1;
+
+/* 7. Outside the database, if nothing above goes back far enough:
+      - CloudWatch Logs Insights, log group /aws/rds/instance/<instance-name>/alert,
+        time range Nov 1:
+            fields @timestamp, @message
+            | filter @message like /Checkpoint not complete/
+            | sort @timestamp asc
+      - Performance Insights for Nov 1: look for the wait event
+        "log file switch (checkpoint incomplete)".
+
+   RESULT FOR TEAM: if Nov 1 shows the same spike, write
+   "Recurring every month-end ETL; redo resize to 6 x 1 GB recommended." */
