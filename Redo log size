@@ -1,0 +1,50 @@
+-- Redo log size and number of groups
+SELECT group#, ROUND(bytes/1048576) mb, members, status FROM v$log;
+
+-- Log switches per hour for the last 2 days (more than 12/hour is too many)
+SELECT TO_CHAR(TRUNC(first_time,'HH24'),'MM-DD HH24') hr, COUNT(*) switches
+FROM v$log_history WHERE first_time > SYSDATE-2
+GROUP BY TRUNC(first_time,'HH24') ORDER BY 1;
+
+
+BEGIN rdsadmin.rdsadmin_util.add_logfile(p_size => '2G'); END;
+/
+-- Add 4 groups. Switch logs, then for each old group once it shows INACTIVE:
+BEGIN rdsadmin.rdsadmin_util.drop_logfile(grp => 1); END;
+/
+
+
+--patch description 
+-- Did any stats operations fail?
+SELECT operation, target, status, start_time
+FROM dba_optstat_operations
+WHERE start_time > SYSTIMESTAMP - INTERVAL '2' DAY AND status <> 'COMPLETED'
+ORDER BY start_time DESC;
+
+-- Any real ORA-01422 errors, not just the patch notes?
+SELECT originating_timestamp, message_text FROM alertlog
+WHERE message_text LIKE '%ORA-01422%' AND message_text NOT LIKE '%Patch Description%'
+  AND originating_timestamp > SYSTIMESTAMP - INTERVAL '7' DAY;
+
+--etl
+-- Jobs that ran in the window (log times are UTC; widen the range if needed)
+SELECT owner, job_name, status,
+       TO_CHAR(actual_start_date,'MM-DD HH24:MI TZR') started, run_duration
+FROM dba_scheduler_job_run_details
+WHERE actual_start_date BETWEEN TIMESTAMP '2026-12-01 08:00:00 UTC'
+                            AND TIMESTAMP '2026-12-01 11:00:00 UTC'
+ORDER BY actual_start_date;
+
+-- Redo generated per hour on Dec 1, against the same hours on a normal day
+SELECT TO_CHAR(TRUNC(first_time,'HH24'),'MM-DD HH24') hr, COUNT(*) logs,
+       ROUND(SUM(blocks*block_size)/1048576) redo_mb
+FROM v$archived_log
+WHERE dest_id = 1 AND first_time > SYSDATE - 3
+GROUP BY TRUNC(first_time,'HH24') ORDER BY 1;
+
+-- If the ETL runs outside the scheduler (Informatica, ADF, etc.), find its login
+SELECT dbusername, userhost, client_program_name, MIN(event_timestamp) first_logon
+FROM unified_audit_trail
+WHERE action_name = 'LOGON' AND return_code = 0
+  AND event_timestamp BETWEEN TIMESTAMP '2026-12-01 08:30:00 UTC' AND TIMESTAMP '2026-12-01 10:00:00 UTC'
+GROUP BY dbusername, userhost, client_program_name;
