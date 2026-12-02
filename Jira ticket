@@ -1,0 +1,201 @@
+=====================================================================
+CR 1 OF 2: RESIZE REDO LOGS - PROD ORACLE RDS (prod-oracle / VALERIDB_A)
+=====================================================================
+TITLE
+  Increase online redo logs from 4 x 128 MB to 6 x 1 GB
+
+CHANGE TYPE / RISK
+  Normal change, low risk. Online, no outage, no application changes.
+
+SUMMARY
+  The monthly ETL causes "Checkpoint not complete" stalls because the redo
+  logs are too small for the write burst. Resizing removes the bottleneck.
+
+BUSINESS JUSTIFICATION
+  - During the monthly ETL (Dec 1, 09:00-11:00 UTC / 3-5 AM CT) the database
+    generated 2,705 MB and 1,699 MB of redo per hour (normal: 12-85 MB/hr),
+    around 50x normal.
+  - 4 x 128 MB redo logs cycled about every 70 seconds (49 and 31 switches/hr
+    vs 12/hr normal), causing "Checkpoint not complete" waits. While these
+    happen, inserts, updates and deletes freeze briefly.
+  - Confirmed in the alert log on Nov 1 and Dec 1: a recurring month-end issue.
+
+CURRENT STATE
+  - Redo: 4 groups x 128 MB, 1 member each (0.5 GB total)
+  - Storage: 5,711 GiB gp3 (12,000 IOPS); FreeStorageSpace ~1,268 GiB (22.2%)
+  - Archivelog retention: 72 hours
+
+PROPOSED STATE
+  - Redo: 6 groups x 1 GB (6 GB total)
+  - The log cycle at peak goes from under 5 minutes to about 30 minutes, so
+    checkpoints finish before a log is reused.
+
+IMPACT
+  - Downtime: none (online operation)
+  - Users: none expected
+  - Storage: +5.5 GB online redo, plus ~4.3 GB of ETL archived logs kept for
+    72h = ~10 GB (worst case ~36 GB). Free storage stays ~22% (min 15%).
+    No storage increase required.
+
+SCHEDULE
+  - Window: <date/time CT>, outside the ETL, backup window and maintenance window
+  - Duration: ~30 minutes
+  - Tested on non-prod (VALERIDB_PRODMIRROR) on <date>
+
+PRE-CHECKS
+  1. Take a manual RDS snapshot: prod-oracle-pre-redo-resize-<yyyymmdd>
+  2. Confirm no ETL or batch jobs are running
+  3. Record the current config:
+     SELECT group#, ROUND(bytes/1048576) mb, members, status FROM v$log ORDER BY group#;
+  4. Confirm FreeStorageSpace in CloudWatch is ~22%
+
+IMPLEMENTATION
+  1. Add 6 new groups:
+     BEGIN
+       FOR i IN 1..6 LOOP rdsadmin.rdsadmin_util.add_logfile(p_size => '1G'); END LOOP;
+     END;
+     /
+  2. Move off the old groups (repeat until groups 1-4 show INACTIVE):
+     BEGIN rdsadmin.rdsadmin_util.switch_logfile; END;
+     /
+     BEGIN rdsadmin.rdsadmin_util.checkpoint; END;
+     /
+     SELECT group#, ROUND(bytes/1048576) mb, status FROM v$log ORDER BY group#;
+  3. Drop the old groups, one at a time, only when INACTIVE:
+     BEGIN rdsadmin.rdsadmin_util.drop_logfile(grp => 1); END;
+     /
+     (repeat for grp => 2, 3, 4)
+
+VALIDATION
+  - v$log shows 6 groups x 1024 MB and no 128 MB groups
+  - No new errors in the alert log
+  - FreeStorageSpace has dropped by about 5.5 GB only
+  - After the next month-end ETL (Jan 1): no "Checkpoint not complete"
+
+ROLLBACK
+  Online: add 128 MB groups back
+  (rdsadmin_util.add_logfile(p_size => '128M')), switch and checkpoint, then
+  drop the 1 GB groups. The manual snapshot is available as a last resort.
+
+CONTACTS
+  Implementer: <name>   Approver: <manager/CAB>   ETL owner: <name>
+
+
+=====================================================================
+CR 2 OF 2: SHRINK AND CAP TEMP TABLESPACE + ADD TEMP MONITORING
+          PROD ORACLE RDS (prod-oracle / VALERIDB_A)
+=====================================================================
+TITLE
+  Shrink TEMP from 3.1 TB to 500 GB, cap its growth at 1 TB, and add
+  TEMP usage monitoring
+
+CHANGE TYPE / RISK
+  Normal change, low risk. Online, no outage. Reduces a storage-full risk.
+
+SUMMARY
+  TEMP has grown to 3.1 TB, is entirely unused, and can autoextend to 32 TB
+  while only 1.27 TB of storage is free. One runaway query could fill the
+  instance storage and stop the database. This change removes that risk.
+
+BUSINESS JUSTIFICATION
+  - TEMP tempfile: 3,157 GB, 100% free (dba_temp_free_space), autoextend
+    YES, MAXSIZE 32,768 GB
+  - Datafiles total only 1,239 GB. TEMP is 2.5x the size of all the data.
+  - FreeStorageSpace: ~1,268 GiB of 5,711 GiB. TEMP's 32 TB limit is far
+    above the space that's actually free. If storage fills, the RDS instance
+    stops (database outage).
+  - Note: RDS storage can't be shrunk, so this doesn't reduce cost. It
+    restores ~2.6 TB of headroom and avoids future storage purchases.
+
+PROPOSED STATE
+  - TEMP shrunk to 500 GB (KEEP 500G)
+  - TEMP MAXSIZE capped at 1,000 GB (interim; tighten after 1 month of data)
+  - New monitoring: DBA_MON.SNAP_TEMP_USAGE job snapshots TEMP usage every
+    5 minutes into DBA_MON.TEMP_USAGE_HIST (~400-day retention), used to set
+    the final size after the next month-end
+
+IMPACT
+  - Downtime: none (online)
+  - Users: none expected if run while TEMP is idle. If a future query needs
+    more than 1 TB of TEMP, that query alone fails with ORA-01652; the
+    database keeps running.
+  - Storage: FreeStorageSpace rises by ~2.6 TB (to ~3.9 TB, ~69%)
+  - Monitoring: tiny table (<1 GB/yr), job runs <1 second every 5 minutes
+
+SCHEDULE
+  - Window: <date/time CT>, off-hours, NOT during the ETL or index rebuilds
+  - Duration: ~30-60 minutes (shrinking a 3 TB tempfile can take time)
+  - Tested on non-prod (VALERIDB_PRODMIRROR) on <date>
+
+PRE-CHECKS
+  1. Confirm nothing is using TEMP (expect no rows, or very small usage):
+     SELECT s.username, s.sid, u.sql_id, ROUND(u.blocks*8192/1073741824,2) temp_gb
+     FROM v$tempseg_usage u JOIN v$session s ON s.saddr = u.session_addr;
+  2. Record peak usage since startup (confirms 500 GB is enough):
+     SELECT tablespace_name, ROUND(max_used_blocks*8192/1073741824,1) peak_used_gb
+     FROM v$sort_segment;
+  3. Record the current tempfile:
+     SELECT file_name, ROUND(bytes/1073741824,1) size_gb,
+            ROUND(maxbytes/1073741824,1) max_gb, autoextensible FROM dba_temp_files;
+  4. Note the current FreeStorageSpace in CloudWatch
+
+IMPLEMENTATION
+  Part A - Shrink and cap TEMP:
+     ALTER TABLESPACE temp SHRINK SPACE KEEP 500G;
+
+     ALTER DATABASE TEMPFILE '/rdsdbdata/db/VALERIDB_A/datafile/o1_mf_temp_jtdrwx5d_.tmp'
+       AUTOEXTEND ON MAXSIZE 1000G;
+
+  Part B - TEMP monitoring:
+     -- Skip the CREATE USER if DBA_MON already exists
+     CREATE USER dba_mon NO AUTHENTICATION DEFAULT TABLESPACE users QUOTA 1G ON users;
+     BEGIN
+       rdsadmin.rdsadmin_util.grant_sys_object('V_$TEMPSEG_USAGE','DBA_MON','SELECT');
+       rdsadmin.rdsadmin_util.grant_sys_object('V_$SESSION','DBA_MON','SELECT');
+     END;
+     /
+     CREATE TABLE dba_mon.temp_usage_hist (
+       snap_time DATE, used_gb NUMBER, top_sql_id VARCHAR2(13),
+       top_user VARCHAR2(128), top_sql_gb NUMBER);
+
+     BEGIN
+       DBMS_SCHEDULER.CREATE_JOB(
+         job_name        => 'DBA_MON.SNAP_TEMP_USAGE',
+         job_type        => 'PLSQL_BLOCK',
+         job_action      => q'[
+           INSERT INTO dba_mon.temp_usage_hist
+           SELECT SYSDATE,
+                  NVL(ROUND(SUM(u.blocks*8192)/1073741824,2),0),
+                  MAX(u.sql_id)   KEEP (DENSE_RANK LAST ORDER BY u.blocks),
+                  MAX(s.username) KEEP (DENSE_RANK LAST ORDER BY u.blocks),
+                  ROUND(MAX(u.blocks)*8192/1073741824,2)
+           FROM v$tempseg_usage u LEFT JOIN v$session s ON s.saddr = u.session_addr;
+           DELETE FROM dba_mon.temp_usage_hist WHERE snap_time < SYSDATE - 400;
+           COMMIT;]',
+         repeat_interval => 'FREQ=MINUTELY;INTERVAL=5',
+         enabled         => TRUE);
+     END;
+     /
+
+VALIDATION
+  - dba_temp_files: TEMP ~500 GB, MAX_GB 1000, AUTOEXTENSIBLE YES
+  - FreeStorageSpace has risen by ~2.6 TB (CloudWatch)
+  - No ORA-01652 or other new errors in the alert log
+  - The monitoring job runs and collects rows:
+      SELECT job_name, state, last_start_date FROM dba_scheduler_jobs WHERE owner='DBA_MON';
+      SELECT COUNT(*), MAX(snap_time) FROM dba_mon.temp_usage_hist;
+  - After the Jan 1 month-end: review the daily peak and set the final
+    KEEP/MAXSIZE (follow-up change)
+
+ROLLBACK
+  - If TEMP is too small (ORA-01652): raise the cap immediately, online:
+      ALTER DATABASE TEMPFILE '<file>' AUTOEXTEND ON MAXSIZE <larger>G;
+    TEMP regrows automatically as needed. No data impact.
+  - Remove the monitoring:
+      BEGIN DBMS_SCHEDULER.DROP_JOB('DBA_MON.SNAP_TEMP_USAGE'); END;
+      /
+      DROP TABLE dba_mon.temp_usage_hist PURGE;
+
+CONTACTS
+  Implementer: <name>   Approver: <manager/CAB>   App/ETL owner: <name>
+=====================================================================
