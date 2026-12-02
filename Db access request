@@ -1,0 +1,127 @@
+VALERI DB Access: Quick Guide
+
+Have ready: PIV, NMEA (must end in PIV+0), your direct supervisor's name, access end date, your @va.gov email, and the list of databases you need.
+
+1. Jira: 3 separate tickets (use the "Access Ticket" link in Confluence)
+
+• ePAS approval: CyberArk User - Production, VA PAS Users, vaecwins_aws_val_user_dev
+• RDP Gateway: vaecwins_aws_val_user_dev
+• Database: list only the databases you need
+
+2. ePAS portal: a separate request from the Jira ticket, and also required
+https://epas.r02.med.va.gov/apps/myva/
+
+• Submit Request → Supervisor/COR: Jose Corona
+• Add 3 roles:
+  ◦ CyberArk User - Production
+  ◦ VA PAS Users
+  ◦ vaecwins_aws_val_user_dev
+• Submit. It's done when it shows "All routing has completed."
+
+3. SNOW: only after Steps 1 and 2 are approved
+
+• "Your IT VAEC Request" link → Submit a Request
+• Ask to add your PIV account to vaecwins_aws_val_user_dev, and include your RDP Jira ticket #
+• Fill in: AWS, Loan Guaranty, AWS Platform, Environment: All, CloudKey ID: 888
+
+4. Done: the DBA team creates your database account and you get an email.
+
+
+Before you start, have these ready
+
+• Your PIV number
+• Your NMEA account. It must end in PIV+0, which is very important.
+• Your direct supervisor's name. It must be your direct supervisor.
+• Your access expiration date
+• Your @va.gov email
+• Which databases you actually need. Ask your lead, because requesting all of them causes delays.
+
+Step 1: Submit 3 separate Jira tickets
+
+Use the "Access Ticket" link in the Confluence page for each one. Do not combine them. In every ticket, leave Environment List blank.
+
+Ticket A: ePAS Request
+
+• Summary: Access Request - ePas Request VALERI/LGA Systems Access - <your name>
+• Application: ePas Requests (LGY, LGYM, VALERI, LGA)
+• Groups to list: CyberArk User - Production, VA PAS Users and vaecwins_aws_val_user_dev
+
+Ticket B: RDP Gateway
+
+• Summary: Access Request - VALERI RDP Gateway Access - <your name>
+• Application: RDP Gateway for RDS Access (RHEL8)
+• Group to list: vaecwins_aws_val_user_dev
+
+Ticket C: Database
+
+• Summary: Access Request - VALERI/LGA Database Request - <your name>
+• Application: Database Request Process (LGY, VALERI, LGA)
+• List only the databases you need:
+  ◦ Lower tier: VAL-PREPROD, VALERI-AUTO, VALERI-DEV1, VALERI-DEV2, VALERI-SIT, VALERI-TSIT, VALERI-RELEASEBUILDER, VALERI-RELEASEBUILDER2, LGYAPDB-STAGING
+  ◦ Prod tier: VAL-PROD, VAL-PROMIRROR, LGYAPDB-PROD
+
+Each ticket's description also needs your role, access expiration, email, PIV and NMEA.
+
+Step 2: Submit the ePAS request (also mandatory)
+
+Portal: https://epas.r02.med.va.gov/apps/myva/
+
+1. Click Submit Request. Set Employee type to Contractor. For Date Expires, use your PIV expiration date. Enter your NMEA, ending in PIV+0.
+2. Under Supervisor/COR, enter Jose Corona (Jose.Corona@va.gov).
+3. Go to the Roles tab and add these:
+   ◦ Purple box: Infrastructure Operations → CyberArk → CyberArk User → Production → Add Selected Role
+   ◦ Pink box: Infrastructure Operations → Groups to Add → search VA PAS Users → OK
+   ◦ Pink box again: VA Enterprise Cloud → Groups to Add → search vaecwins_aws_val_user_dev → OK
+4. Click Submit & Submit.
+5. To track it, go to My Documents → your document → Routes tab → "Notify AD with Group Roles" (the WRTxxxx link). It's done when it says "All routing has completed."
+
+⚠️ The AD team handles this step separately. The DBA and Ops teams cannot speed it up.
+
+
+
+
+
+
+
+
+
+
+
+Overview: How you get VALERI database access
+
+Access is approved in stages, and each stage depends on the one before it:
+
+1. Get approval (Jira): your lead, Ops and OIT approve your access.
+2. Get your roles (ePAS): the AD team adds the required groups to your account.
+3. Get gateway access (SNOW): Ops adds you to the gateway server you connect through.
+4. Get your database account (DBA): the DBA team creates your login in the databases you requested.
+
+Complete the stages in order. If you skip one or combine tickets, your request will be delayed.
+
+Steps
+
+Have ready: PIV, NMEA (must end in PIV+0), your direct supervisor's name, access end date, your @va.gov email, and the list of databases you need.
+
+1. Jira: 3 separate tickets (use the "Access Ticket" link in Confluence)
+
+• ePAS approval: CyberArk User - Production, VA PAS Users, vaecwins_aws_val_user_dev
+• RDP Gateway: vaecwins_aws_val_user_dev
+• Database: list only the databases you need
+
+2. ePAS portal (separate from Jira, and also required)
+https://epas.r02.med.va.gov/apps/myva/
+
+• Submit Request → Supervisor/COR: Jose Corona
+• Add 3 roles:
+  ◦ CyberArk User - Production
+  ◦ VA PAS Users
+  ◦ vaecwins_aws_val_user_dev
+• Submit. It's done when it shows "All routing has completed."
+
+3. SNOW (only after Steps 1 and 2 are approved)
+
+• "Your IT VAEC Request" link → Submit a Request
+• Ask to add your PIV account to vaecwins_aws_val_user_dev, and include your RDP Jira ticket #
+• Fill in: AWS, Loan Guaranty, AWS Platform, Environment: All, CloudKey ID: 888
+
+4. Done: the DBA team creates your database account and you get an
