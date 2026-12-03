@@ -1,0 +1,1520 @@
+# Oracle on Amazon RDS — DBA Runbook
+
+_Last updated: 2026-12-01_
+
+## Contents
+
+1. [How to use this runbook](#how-to-use-this-runbook)
+2. [One-time setup](#one-time-setup)
+3. [Daily checklist](#daily-checklist)
+4. [Weekly checklist](#weekly-checklist)
+5. [Monthly: user and service account access review](#monthly-user-and-service-account-access-review)
+6. [Monthly: password rotation](#monthly-password-rotation)
+7. [Monthly: capacity planning](#monthly-capacity-planning)
+8. [Monthly: audit review](#monthly-audit-review)
+9. [Monthly: configuration, patching and licensing](#monthly-configuration-patching-and-licensing)
+10. [Quarterly and annual tasks](#quarterly-and-annual-tasks)
+11. [Security baseline and hardening](#security-baseline-and-hardening)
+12. [Backup, recovery and high availability](#backup-recovery-and-high-availability)
+13. [User onboarding and offboarding](#user-onboarding-and-offboarding)
+14. [Incident response kit](#incident-response-kit)
+15. [AWS-side checks](#aws-side-checks)
+16. [Decision guide](#decision-guide)
+17. [RDS-specific notes](#rds-specific-notes)
+
+## How to use this runbook
+
+This runbook covers the daily, weekly, monthly, quarterly and annual work for Oracle on Amazon RDS. Every check comes with a query you can copy and paste. It's written for RDS for Oracle 19c and later (21c works too). It assumes you connect as the RDS master user or a named DBA. You have no SYSDBA or OS access, so privileged actions go through the `rdsadmin` packages.
+
+**Conventions**
+
+- Queries are plain SQL. They run in SQL Developer, Toad, DBeaver or SQL\*Plus. On a multitenant instance, connect to the PDB.
+- Every check is read-only unless its heading says **CHANGES DATA**.
+- Any row that needs a decision returns `ATTENTION` in a status column. If you save output to logs, you can grep for that word.
+- Thresholds are literal numbers with a comment beside them, so you can edit them in place.
+- Service accounts are found by name pattern. Change `^(SVC|APP|ETL|BATCH|INT|API|SRV)_|_(SVC|APP|ETL|BATCH)$` everywhere it appears so it matches your own naming standard.
+- **Test every query on non-production first.**
+
+**Cadence at a glance**
+
+| Cadence | Time | Focus |
+| --- | --- | --- |
+| Daily | 10–15 min | Health board, sessions and blocking, storage, alert log, jobs, failed logons, account changes, AWS health |
+| Weekly | 30–45 min | Top SQL, waits, memory, stats, unusable indexes, unindexed FKs, job durations, backup verification |
+| Monthly | 2–3 hrs | Access review, password rotation, capacity forecast, audit review, patching, licensing, config drift |
+| Quarterly | half day | Restore test, RU upgrade, failover test, access recertification, CA cert, DR review |
+| Annually | 1 day | Major version plan, instance right-sizing, Reserved Instance review, full security assessment, runbook refresh |
+
+## One-time setup
+
+Plan on about half a day. Once this is done, the daily routine takes minutes.
+
+1. **Admin host.** Use a bastion or admin host in the same VPC. It needs `sqlplus` or SQLcl (Instant Client is fine), AWS CLI v2 and `jq`.
+2. **Credentials.** Never put passwords in scripts, cron or shell history. Use one of these:
+   - An Oracle wallet (a secure external password store) with a TNS alias for each database.
+   - AWS Secrets Manager. Turn on `--manage-master-user-password` so RDS rotates the master secret for you.
+3. **Named DBA accounts.** Give each DBA their own login with the DBA role. Keep the master user for break-glass only.
+4. **Password verify function and the two standard profiles.** See *Monthly: password rotation*, setup queries P1–P3.
+5. **Audit baseline.** Enable the policies in *Monthly: audit review*, setup query A1.
+6. **Log export.** In the RDS console, under Modify → Log exports, turn on `alert`, `audit`, `listener` and `trace` for export to CloudWatch Logs. Set a retention period on each log group.
+7. **Enhanced Monitoring and Performance Insights.** Turn both on, with Enhanced Monitoring at 60 seconds or less. Performance Insights gives you AWR-style analysis without a Diagnostics Pack licence.
+8. **CloudWatch alarms and an SNS topic.** See *AWS-side checks*.
+9. **Parameter and option groups.** Use custom groups, never the defaults, so you can change settings later. Record a baseline of non-default parameters (query M38).
+10. **Archivelog retention.** Set this to cover your longest replication or log-mining need. Every hour kept uses local storage.
+
+```sql
+-- CHANGES CONFIG: keep 24 hours of archived logs on the instance
+BEGIN
+  rdsadmin.rdsadmin_util.set_configuration(name => 'archivelog retention hours', value => '24');
+END;
+/
+```
+
+11. **History tables, optional but recommended.** Capacity trends need a daily snapshot of tablespace usage. A small schema and a scheduler job do the job:
+
+```sql
+-- CHANGES DATA: run once as master/DBA
+CREATE USER dba_mon NO AUTHENTICATION DEFAULT TABLESPACE users QUOTA 500M ON users;
+CREATE TABLE dba_mon.ts_usage_hist (
+  snap_date DATE, tablespace_name VARCHAR2(128), used_mb NUMBER, max_mb NUMBER);
+BEGIN
+  DBMS_SCHEDULER.CREATE_JOB(
+    job_name        => 'DBA_MON.SNAP_TS_USAGE',
+    job_type        => 'PLSQL_BLOCK',
+    job_action      => q'[BEGIN
+      INSERT INTO dba_mon.ts_usage_hist
+      SELECT TRUNC(SYSDATE), m.tablespace_name,
+             ROUND(m.used_space*t.block_size/1048576), ROUND(m.tablespace_size*t.block_size/1048576)
+      FROM dba_tablespace_usage_metrics m JOIN dba_tablespaces t ON t.tablespace_name = m.tablespace_name;
+      DELETE FROM dba_mon.ts_usage_hist WHERE snap_date < SYSDATE - 400;
+      COMMIT; END;]',
+    repeat_interval => 'FREQ=DAILY;BYHOUR=6',
+    enabled         => TRUE);
+END;
+/
+```
+
+The job needs `SELECT` on `DBA_TABLESPACE_USAGE_METRICS` and `DBA_TABLESPACES`. Grant those to `DBA_MON` with `rdsadmin.rdsadmin_util.grant_sys_object`.
+
+## Daily checklist
+
+Start with the health board (D1). If every row says OK and the AWS checks are clean, you're done. Otherwise, open the query each ATTENTION row points to.
+
+- [ ] D1 health board, then follow up on any ATTENTION rows
+- [ ] Check the AWS side: events, storage, CPU, latency, backups (see *AWS-side checks*)
+- [ ] D9 failed logons, and D10 account and privilege changes, matched against change tickets
+- [ ] Record what you found and fixed in the ops log
+
+**D1. Health board**
+
+```sql
+SELECT check_name, found, threshold,
+       CASE WHEN found > threshold THEN 'ATTENTION' ELSE 'OK' END AS status, look_at
+FROM (
+  SELECT 'Tablespaces >= 85% of max' check_name,
+         (SELECT COUNT(*) FROM dba_tablespace_usage_metrics WHERE used_percent >= 85) found, 0 threshold, 'D4' look_at FROM dual
+  UNION ALL SELECT 'Blocking sessions', (SELECT COUNT(*) FROM v$session WHERE blocking_session IS NOT NULL), 0, 'D3 / I2' FROM dual
+  UNION ALL SELECT 'User SQL active > 30 min', (SELECT COUNT(*) FROM v$session WHERE type='USER' AND status='ACTIVE'
+         AND last_call_et > 1800 AND username NOT IN ('RDSADMIN')), 0, 'D3' FROM dual
+  UNION ALL SELECT 'Processes % of limit', (SELECT ROUND(100*current_utilization/TO_NUMBER(TRIM(limit_value)))
+         FROM v$resource_limit WHERE resource_name='processes'), 80, 'D2' FROM dual
+  UNION ALL SELECT 'Alert log ORA- lines (24h)', (SELECT COUNT(*) FROM alertlog WHERE originating_timestamp > SYSTIMESTAMP - INTERVAL '1' DAY
+         AND message_text LIKE '%ORA-%'), 0, 'D6' FROM dual
+  UNION ALL SELECT 'Scheduler job failures (24h)', (SELECT COUNT(*) FROM dba_scheduler_job_run_details
+         WHERE log_date > SYSTIMESTAMP - INTERVAL '1' DAY AND status <> 'SUCCEEDED'), 0, 'D7' FROM dual
+  UNION ALL SELECT 'Failed logons (24h)', (SELECT COUNT(*) FROM unified_audit_trail WHERE event_timestamp > SYSTIMESTAMP - INTERVAL '1' DAY
+         AND action_name='LOGON' AND return_code <> 0), 10, 'D9' FROM dual
+  UNION ALL SELECT 'Accounts locked (24h)', (SELECT COUNT(*) FROM dba_users WHERE lock_date > SYSDATE-1 AND oracle_maintained='N'), 0, 'D11' FROM dual
+  UNION ALL SELECT 'Passwords expiring in 14 days', (SELECT COUNT(*) FROM dba_users WHERE account_status LIKE 'OPEN%'
+         AND oracle_maintained='N' AND expiry_date BETWEEN SYSDATE AND SYSDATE+14), 0, 'M17' FROM dual
+  UNION ALL SELECT 'Open accounts with default password', (SELECT COUNT(*) FROM dba_users_with_defpwd d JOIN dba_users u
+         ON u.username=d.username WHERE u.account_status LIKE 'OPEN%'), 0, 'D12' FROM dual
+  UNION ALL SELECT 'Invalid app objects', (SELECT COUNT(*) FROM dba_objects o JOIN dba_users u ON u.username=o.owner
+         WHERE o.status='INVALID' AND u.oracle_maintained='N'), 0, 'D8' FROM dual
+  UNION ALL SELECT 'Unusable indexes', (SELECT COUNT(*) FROM dba_indexes WHERE status='UNUSABLE')
+         + (SELECT COUNT(*) FROM dba_ind_partitions WHERE status='UNUSABLE'), 0, 'W5' FROM dual
+  UNION ALL SELECT 'Undo errors (24h)', (SELECT NVL(SUM(ssolderrcnt+nospaceerrcnt),0) FROM v$undostat WHERE begin_time > SYSDATE-1), 0, 'D5' FROM dual
+  UNION ALL SELECT 'Redo switches, busiest hour', (SELECT NVL(MAX(c),0) FROM (SELECT COUNT(*) c FROM v$log_history
+         WHERE first_time > SYSDATE-1 GROUP BY TRUNC(first_time,'HH24'))), 12, 'W8' FROM dual
+)
+ORDER BY CASE WHEN found > threshold THEN 0 ELSE 1 END, check_name;
+```
+
+**D2. Instance status and session limits**
+
+```sql
+SELECT d.name, d.open_mode, d.database_role, d.log_mode, i.version_full,
+       TO_CHAR(i.startup_time,'YYYY-MM-DD HH24:MI') started, ROUND(SYSDATE - i.startup_time,1) up_days,
+       CASE WHEN i.startup_time > SYSDATE-1 THEN 'ATTENTION: restarted in 24h' ELSE 'OK' END status
+FROM v$database d CROSS JOIN v$instance i;
+
+SELECT resource_name, current_utilization, max_utilization, limit_value,
+       CASE WHEN TRIM(limit_value) NOT IN ('UNLIMITED','0')
+             AND current_utilization >= 0.8*TO_NUMBER(TRIM(limit_value)) THEN 'ATTENTION' ELSE 'OK' END status
+FROM v$resource_limit WHERE resource_name IN ('processes','sessions','transactions');
+```
+
+**D3. Active, long-running and blocking sessions**
+
+```sql
+-- What is running now, longest first
+SELECT s.sid, s.serial#, s.username, s.sql_id, s.event, s.wait_class,
+       s.last_call_et active_secs, s.machine, s.module, SUBSTR(q.sql_text,1,80) sql_text
+FROM v$session s LEFT JOIN v$sqlarea q ON q.sql_id = s.sql_id
+WHERE s.type='USER' AND s.status='ACTIVE' AND s.wait_class <> 'Idle'
+  AND s.sid <> SYS_CONTEXT('USERENV','SID')
+ORDER BY s.last_call_et DESC;
+
+-- Who is blocking whom
+SELECT w.sid waiter_sid, w.username waiter, w.event, ROUND(w.wait_time_micro/1e6) waiting_secs,
+       b.sid blocker_sid, b.serial# blocker_serial, b.username blocker, b.status blocker_status,
+       b.sql_id blocker_sql, b.last_call_et blocker_secs, b.machine blocker_machine
+FROM v$session w JOIN v$session b ON b.sid = w.blocking_session
+ORDER BY w.wait_time_micro DESC;
+```
+
+A blocker that has been INACTIVE for a long time is usually an application holding an open transaction. Confirm with the app owner before you kill it (I6).
+
+**D4. Tablespace, temp and storage**
+
+```sql
+SELECT m.tablespace_name, t.contents,
+       ROUND(m.used_space*t.block_size/1048576) used_mb,
+       ROUND(m.tablespace_size*t.block_size/1048576) max_mb,
+       ROUND(m.used_percent,1) pct_of_max,
+       CASE WHEN m.used_percent >= 90 THEN 'ATTENTION' WHEN m.used_percent >= 85 THEN 'WARNING' ELSE 'OK' END status
+FROM dba_tablespace_usage_metrics m JOIN dba_tablespaces t ON t.tablespace_name = m.tablespace_name
+ORDER BY m.used_percent DESC;
+
+SELECT tablespace_name, ROUND(tablespace_size/1048576) size_mb, ROUND(free_space/1048576) free_mb
+FROM dba_temp_free_space;
+
+-- Datafiles that cannot grow
+SELECT tablespace_name, file_name, ROUND(bytes/1048576) mb FROM dba_data_files WHERE autoextensible='NO';
+```
+
+`pct_of_max` already accounts for autoextend, so it's the number to watch. Also check the CloudWatch `FreeStorageSpace` metric, because tablespaces can grow only as far as the instance's allocated storage.
+
+**D5. Undo health (24h)**
+
+```sql
+SELECT ROUND(MAX(maxquerylen)/60) longest_query_min, SUM(ssolderrcnt) ora_01555,
+       SUM(nospaceerrcnt) undo_space_errors,
+       CASE WHEN SUM(ssolderrcnt)+SUM(nospaceerrcnt) > 0 THEN 'ATTENTION' ELSE 'OK' END status
+FROM v$undostat WHERE begin_time > SYSDATE - 1;
+```
+
+**D6. Alert log errors (24h)**
+
+```sql
+SELECT TO_CHAR(originating_timestamp,'YYYY-MM-DD HH24:MI:SS') logged_at, SUBSTR(message_text,1,200) message
+FROM alertlog
+WHERE originating_timestamp > SYSTIMESTAMP - INTERVAL '1' DAY
+  AND (message_text LIKE '%ORA-%' OR message_text LIKE '%TNS-%' OR message_text LIKE '%Checkpoint not complete%'
+       OR message_text LIKE '%Deadlock%' OR message_text LIKE '%unable to extend%'
+       OR message_text LIKE '%Starting ORACLE%' OR message_text LIKE '%Shutting down%')
+ORDER BY originating_timestamp;
+```
+
+**D7. Scheduler job failures and overdue jobs**
+
+```sql
+SELECT owner, job_name, status, error#, TO_CHAR(log_date,'MM-DD HH24:MI') logged,
+       SUBSTR(additional_info,1,200) details
+FROM dba_scheduler_job_run_details
+WHERE log_date > SYSTIMESTAMP - INTERVAL '1' DAY AND status <> 'SUCCEEDED'
+ORDER BY log_date DESC;
+
+SELECT owner, job_name, state, TO_CHAR(next_run_date,'YYYY-MM-DD HH24:MI') was_due
+FROM dba_scheduler_jobs
+WHERE enabled='TRUE' AND state NOT IN ('RUNNING','COMPLETED','SUCCEEDED')
+  AND next_run_date < SYSTIMESTAMP - INTERVAL '1' HOUR;
+```
+
+**D8. Invalid objects**
+
+```sql
+SELECT o.owner, o.object_type, o.object_name, TO_CHAR(o.last_ddl_time,'YYYY-MM-DD HH24:MI') last_ddl
+FROM dba_objects o JOIN dba_users u ON u.username = o.owner
+WHERE o.status='INVALID' AND u.oracle_maintained='N'
+ORDER BY o.owner, o.object_type;
+```
+
+Recompile them with I10.
+
+**D9. Failed logons (24h)**
+
+```sql
+SELECT dbusername, return_code, os_username, userhost, client_program_name, COUNT(*) attempts,
+       TO_CHAR(MIN(event_timestamp),'MM-DD HH24:MI') first_seen, TO_CHAR(MAX(event_timestamp),'MM-DD HH24:MI') last_seen
+FROM unified_audit_trail
+WHERE event_timestamp > SYSTIMESTAMP - INTERVAL '1' DAY AND action_name='LOGON' AND return_code <> 0
+GROUP BY dbusername, return_code, os_username, userhost, client_program_name
+ORDER BY attempts DESC;
+```
+
+Use the return code to tell what happened:
+
+- **1017:** wrong password
+- **28000:** account locked
+- **28001:** password expired
+
+One service account failing from one app host usually means the app has a stale password. Many usernames failing from one host may be password spraying.
+
+**D10. Account and privilege changes (24h)**
+
+```sql
+SELECT TO_CHAR(event_timestamp,'MM-DD HH24:MI:SS') at_time, dbusername, action_name, object_name, userhost, return_code,
+       SUBSTR(REGEXP_REPLACE(sql_text,'(IDENTIFIED BY)\s+\S+','\1 ****',1,0,'i'),1,200) sql_text
+FROM unified_audit_trail
+WHERE event_timestamp > SYSTIMESTAMP - INTERVAL '1' DAY
+  AND action_name IN ('CREATE USER','ALTER USER','DROP USER','CREATE ROLE','DROP ROLE','GRANT','REVOKE',
+      'CREATE PROFILE','ALTER PROFILE','ALTER SYSTEM','CREATE DATABASE LINK','CREATE DIRECTORY',
+      'AUDIT','NOAUDIT','CREATE AUDIT POLICY','ALTER AUDIT POLICY','DROP AUDIT POLICY')
+ORDER BY event_timestamp;
+```
+
+Every row should match a change ticket.
+
+**D11. Locked or newly expired accounts, and new users**
+
+```sql
+SELECT username, account_status, profile, TO_CHAR(lock_date,'YYYY-MM-DD HH24:MI') lock_date,
+       TO_CHAR(expiry_date,'YYYY-MM-DD') expiry_date, TO_CHAR(created,'YYYY-MM-DD') created
+FROM dba_users
+WHERE oracle_maintained='N'
+  AND (lock_date > SYSDATE-1 OR expiry_date BETWEEN SYSDATE-1 AND SYSDATE OR created > SYSDATE-7)
+ORDER BY lock_date DESC NULLS LAST;
+```
+
+**D12. Default passwords and DBA holders**
+
+```sql
+SELECT d.username, u.account_status FROM dba_users_with_defpwd d
+JOIN dba_users u ON u.username = d.username WHERE u.account_status LIKE 'OPEN%';
+
+SELECT DISTINCT u.username, u.account_status, TO_CHAR(u.last_login,'YYYY-MM-DD') last_login
+FROM (SELECT grantee FROM dba_role_privs CONNECT BY PRIOR grantee = granted_role START WITH granted_role='DBA') r
+JOIN dba_users u ON u.username = r.grantee
+WHERE u.oracle_maintained='N' ORDER BY 1;
+```
+
+If an open account still has a default password, change it or lock it today. Any new name on the DBA list needs to be explained.
+
+## Weekly checklist
+
+The weekly pass looks for slow drift: SQL that has crept to the top, stats that have gone stale, and jobs that are getting slower. Compare each result with last week's.
+
+- [ ] W1–W3: top SQL and waits. Is anything new at the top?
+- [ ] W4: memory (SGA/PGA)
+- [ ] W5–W7: unusable indexes, stale stats, autotask health
+- [ ] W8: redo switch rate
+- [ ] W9: unindexed foreign keys
+- [ ] W10: job durations against their 30-day average
+- [ ] Confirm last night's automated backup and the latest restorable time (see *Backup, recovery and HA*)
+- [ ] Review Performance Insights for the week's top waits and SQL
+
+**W1. Top SQL by total elapsed time**
+
+```sql
+SELECT sql_id, parsing_schema_name, executions,
+       ROUND(elapsed_time/1e6) total_secs, ROUND(elapsed_time/1e6/NULLIF(executions,0),3) secs_per_exec,
+       ROUND(buffer_gets/NULLIF(executions,0)) gets_per_exec, ROUND(disk_reads/NULLIF(executions,0)) reads_per_exec,
+       SUBSTR(sql_text,1,100) sql_text
+FROM v$sqlarea
+WHERE parsing_schema_name NOT IN ('SYS','RDSADMIN')
+ORDER BY elapsed_time DESC FETCH FIRST 15 ROWS ONLY;
+```
+
+**W2. SQL not using bind variables**
+
+```sql
+SELECT force_matching_signature, COUNT(*) versions, MAX(sql_id) sample_sql_id,
+       MAX(parsing_schema_name) schema_name, SUBSTR(MAX(sql_text),1,100) sql_text
+FROM v$sqlarea
+WHERE force_matching_signature > 0 AND parsing_schema_name NOT IN ('SYS','RDSADMIN')
+GROUP BY force_matching_signature HAVING COUNT(*) > 50
+ORDER BY versions DESC FETCH FIRST 10 ROWS ONLY;
+```
+
+**W3. Top wait events**
+
+```sql
+SELECT event, wait_class, total_waits, ROUND(time_waited_micro/1e6) waited_secs,
+       ROUND(time_waited_micro/NULLIF(total_waits,0)/1000,2) avg_ms
+FROM v$system_event WHERE wait_class <> 'Idle'
+ORDER BY time_waited_micro DESC FETCH FIRST 15 ROWS ONLY;
+```
+
+What the common events usually mean:
+
+- **`db file sequential read` averaging over 10 ms:** storage latency, or you're hitting the IOPS limit. Check `ReadLatency` and `ReadIOPS` in CloudWatch.
+- **`log file sync`:** commit-heavy code or slow redo writes.
+- **`enq: TX - row lock contention`:** locking in the application.
+
+**W4. Memory**
+
+```sql
+SELECT name, ROUND(bytes/1048576) mb, resizeable FROM v$sgainfo ORDER BY bytes DESC;
+
+SELECT name, CASE WHEN unit='bytes' THEN ROUND(value/1048576)||' MB' ELSE TO_CHAR(value) END value
+FROM v$pgastat
+WHERE name IN ('aggregate PGA target parameter','total PGA allocated','maximum PGA allocated',
+               'over allocation count','cache hit percentage');
+```
+
+If `over allocation count` is above 0, raise `pga_aggregate_target` in the parameter group.
+
+**W5. Unusable indexes**
+
+```sql
+SELECT owner, index_name, NULL partition_name, status FROM dba_indexes WHERE status='UNUSABLE'
+UNION ALL
+SELECT index_owner, index_name, partition_name, status FROM dba_ind_partitions WHERE status='UNUSABLE';
+-- Fix: ALTER INDEX owner.index_name REBUILD ONLINE;  (add PARTITION p for partitions)
+```
+
+**W6. Stale or missing optimizer statistics**
+
+```sql
+SELECT s.owner, COUNT(*) tables,
+       SUM(CASE WHEN s.stale_stats='YES' THEN 1 ELSE 0 END) stale,
+       SUM(CASE WHEN s.last_analyzed IS NULL THEN 1 ELSE 0 END) never_analyzed,
+       TO_CHAR(MIN(s.last_analyzed),'YYYY-MM-DD') oldest
+FROM dba_tab_statistics s JOIN dba_users u ON u.username = s.owner
+WHERE u.oracle_maintained='N' AND s.object_type='TABLE'
+GROUP BY s.owner ORDER BY stale DESC;
+```
+
+Fix it with I11.
+
+**W7. Automatic maintenance tasks**
+
+```sql
+SELECT client_name, status FROM dba_autotask_client;
+
+SELECT client_name, job_status, COUNT(*) runs, TO_CHAR(MAX(job_start_time),'YYYY-MM-DD HH24:MI') last_start
+FROM dba_autotask_job_history
+WHERE job_start_time > SYSTIMESTAMP - INTERVAL '7' DAY
+GROUP BY client_name, job_status;
+```
+
+`auto optimizer stats collection` should show ENABLED, with successful runs.
+
+**W8. Redo log switches per hour**
+
+```sql
+SELECT TO_CHAR(TRUNC(first_time,'HH24'),'YYYY-MM-DD HH24') hour, COUNT(*) switches,
+       CASE WHEN COUNT(*) > 12 THEN 'ATTENTION' ELSE 'OK' END status
+FROM v$log_history WHERE first_time > SYSDATE - 7
+GROUP BY TRUNC(first_time,'HH24') HAVING COUNT(*) > 6
+ORDER BY 1;
+
+SELECT group#, thread#, ROUND(bytes/1048576) size_mb, members, status FROM v$log ORDER BY group#;
+```
+
+Aim for 4–6 switches an hour at peak. If you see more than 12, enlarge the redo logs with I13.
+
+**W9. Foreign keys without an index**
+
+```sql
+SELECT c.owner, c.table_name, c.constraint_name, cc.column_name
+FROM dba_constraints c
+JOIN dba_cons_columns cc ON cc.owner = c.owner AND cc.constraint_name = c.constraint_name
+JOIN dba_users u ON u.username = c.owner
+WHERE c.constraint_type='R' AND u.oracle_maintained='N'
+  AND NOT EXISTS (SELECT 1 FROM dba_ind_columns ic WHERE ic.table_owner = cc.owner AND ic.table_name = cc.table_name
+                  AND ic.column_name = cc.column_name AND ic.column_position = cc.position)
+ORDER BY 1,2;
+```
+
+**W10. Jobs running slower than usual**
+
+```sql
+WITH d AS (
+  SELECT owner, job_name, log_date,
+         EXTRACT(DAY FROM run_duration)*86400 + EXTRACT(HOUR FROM run_duration)*3600
+       + EXTRACT(MINUTE FROM run_duration)*60 + EXTRACT(SECOND FROM run_duration) secs
+  FROM dba_scheduler_job_run_details
+  WHERE log_date > SYSTIMESTAMP - INTERVAL '30' DAY AND status='SUCCEEDED')
+SELECT owner, job_name, COUNT(*) runs, ROUND(AVG(secs)) avg_secs,
+       ROUND(MAX(secs) KEEP (DENSE_RANK LAST ORDER BY log_date)) last_secs,
+       CASE WHEN MAX(secs) KEEP (DENSE_RANK LAST ORDER BY log_date) > 2*AVG(secs) AND AVG(secs) > 60
+            THEN 'ATTENTION' ELSE 'OK' END status
+FROM d GROUP BY owner, job_name
+ORDER BY status, last_secs DESC;
+```
+
+**W11. Housekeeping: SYSAUX and recycle bin**
+
+```sql
+SELECT occupant_name, ROUND(space_usage_kbytes/1024) mb FROM v$sysaux_occupants
+ORDER BY space_usage_kbytes DESC FETCH FIRST 10 ROWS ONLY;
+
+SELECT owner, COUNT(*) objects, ROUND(SUM(space*8192)/1048576) approx_mb FROM dba_recyclebin GROUP BY owner;
+-- Clear once confirmed: PURGE DBA_RECYCLEBIN;
+```
+
+## Monthly: user and service account access review
+
+Every month, make a decision about every dormant account, every powerful privilege and every PUBLIC grant. Save the output as audit evidence. Use the *Decision guide* for the default action on each finding.
+
+- [ ] M1 inventory, compared with last month's
+- [ ] M2 dormant accounts: lock or confirm with the owner
+- [ ] M3–M5: password age and profile assignment
+- [ ] M6–M10: powerful roles, ANY privileges, direct grants, PUBLIC grants
+- [ ] M11–M12: DB links, proxies, directories, quotas
+- [ ] M13–M15: review the generated fix commands and run the approved ones
+
+**M1. Account inventory**
+
+```sql
+SELECT u.username,
+       CASE WHEN REGEXP_LIKE(u.username,'^(SVC|APP|ETL|BATCH|INT|API|SRV)_|_(SVC|APP|ETL|BATCH)$','i')
+            THEN 'SERVICE' ELSE 'HUMAN?' END account_type,
+       u.account_status, u.profile, u.authentication_type,
+       TO_CHAR(u.created,'YYYY-MM-DD') created, TO_CHAR(u.last_login,'YYYY-MM-DD') last_login,
+       TRUNC(SYSDATE - CAST(u.last_login AS DATE)) days_since_login,
+       TRUNC(SYSDATE - u.password_change_date) password_age_days,
+       TO_CHAR(u.expiry_date,'YYYY-MM-DD') password_expires,
+       (SELECT COUNT(*) FROM dba_objects o WHERE o.owner = u.username) objects_owned
+FROM dba_users u
+WHERE u.oracle_maintained='N' AND u.username NOT IN ('RDSADMIN','RDSSEC','RDS_DATAGUARD')
+ORDER BY account_type, u.username;
+```
+
+If `password_change_date` errors, your 19c Release Update is too old. Remove that column.
+
+**M2. Dormant accounts (no login in 90 days)**
+
+```sql
+SELECT u.username, u.account_status, NVL(TO_CHAR(u.last_login,'YYYY-MM-DD'),'NEVER') last_login,
+       TO_CHAR(u.created,'YYYY-MM-DD') created,
+       (SELECT COUNT(*) FROM dba_objects o WHERE o.owner = u.username) objects_owned,
+       CASE WHEN u.account_status LIKE 'OPEN%' THEN 'ATTENTION' ELSE 'already locked' END status
+FROM dba_users u
+WHERE u.oracle_maintained='N' AND u.username NOT IN ('RDSADMIN','RDSSEC','RDS_DATAGUARD')
+  AND (u.last_login IS NULL OR u.last_login < SYSTIMESTAMP - INTERVAL '90' DAY)
+  AND u.created < SYSDATE - 7
+ORDER BY u.account_status, u.last_login NULLS FIRST;
+```
+
+**M3. Password age against policy (humans 90 days, service accounts 365)**
+
+```sql
+SELECT username, profile, TRUNC(SYSDATE - password_change_date) age_days,
+       CASE WHEN REGEXP_LIKE(username,'^(SVC|APP|ETL|BATCH|INT|API|SRV)_|_(SVC|APP|ETL|BATCH)$','i')
+            THEN CASE WHEN SYSDATE - password_change_date > 365 THEN 'ATTENTION' ELSE 'OK' END
+            ELSE CASE WHEN SYSDATE - password_change_date > 90 THEN 'ATTENTION' ELSE 'OK' END END status
+FROM dba_users
+WHERE oracle_maintained='N' AND authentication_type='PASSWORD' AND account_status LIKE 'OPEN%'
+  AND username NOT IN ('RDSADMIN','RDSSEC','RDS_DATAGUARD')
+ORDER BY age_days DESC NULLS FIRST;
+```
+
+**M4. Profiles and their password rules**
+
+```sql
+SELECT * FROM (SELECT profile, resource_name, limit FROM dba_profiles
+  WHERE resource_name IN ('FAILED_LOGIN_ATTEMPTS','PASSWORD_LIFE_TIME','PASSWORD_GRACE_TIME','PASSWORD_REUSE_MAX',
+        'PASSWORD_LOCK_TIME','PASSWORD_VERIFY_FUNCTION','INACTIVE_ACCOUNT_TIME','PASSWORD_ROLLOVER_TIME','IDLE_TIME'))
+PIVOT (MAX(limit) FOR resource_name IN ('FAILED_LOGIN_ATTEMPTS' failed, 'PASSWORD_LIFE_TIME' life, 'PASSWORD_GRACE_TIME' grace,
+  'PASSWORD_REUSE_MAX' reuse, 'PASSWORD_LOCK_TIME' lock_time, 'PASSWORD_VERIFY_FUNCTION' verify_fn,
+  'INACTIVE_ACCOUNT_TIME' inactive, 'PASSWORD_ROLLOVER_TIME' rollover, 'IDLE_TIME' idle))
+ORDER BY profile;
+```
+
+**M5. Open accounts still on the DEFAULT profile**
+
+```sql
+SELECT username, account_status FROM dba_users
+WHERE profile='DEFAULT' AND oracle_maintained='N' AND account_status LIKE 'OPEN%'
+  AND username NOT IN ('RDSADMIN','RDSSEC','RDS_DATAGUARD');
+```
+
+**M6. Users holding powerful roles, by any path**
+
+```sql
+SELECT DISTINCT x.root_role powerful_role, u.username, u.account_status
+FROM (SELECT CONNECT_BY_ROOT granted_role root_role, grantee FROM dba_role_privs
+      CONNECT BY PRIOR grantee = granted_role
+      START WITH granted_role IN ('DBA','IMP_FULL_DATABASE','EXP_FULL_DATABASE','DATAPUMP_IMP_FULL_DATABASE',
+        'DATAPUMP_EXP_FULL_DATABASE','SELECT_CATALOG_ROLE','EXECUTE_CATALOG_ROLE','AUDIT_ADMIN','SCHEDULER_ADMIN')) x
+JOIN dba_users u ON u.username = x.grantee
+WHERE u.oracle_maintained='N' ORDER BY 1,2;
+```
+
+**M7. High-risk system privileges**
+
+```sql
+SELECT p.grantee, p.privilege, p.admin_option,
+       CASE WHEN p.privilege IN ('ALTER SYSTEM','BECOME USER','GRANT ANY ROLE','GRANT ANY PRIVILEGE','GRANT ANY OBJECT PRIVILEGE',
+            'ALTER USER','CREATE USER','DROP USER','EXEMPT ACCESS POLICY','EXEMPT REDACTION POLICY','ALTER DATABASE',
+            'AUDIT SYSTEM','SELECT ANY DICTIONARY','CREATE ANY PROCEDURE','EXECUTE ANY PROCEDURE','CREATE ANY JOB',
+            'CREATE EXTERNAL JOB','UNLIMITED TABLESPACE') OR p.admin_option='YES'
+            THEN 'ATTENTION' ELSE 'review' END status
+FROM dba_sys_privs p
+WHERE (p.privilege LIKE '%ANY%' OR p.privilege IN ('ALTER SYSTEM','BECOME USER','ALTER USER','CREATE USER','DROP USER',
+       'ALTER DATABASE','AUDIT SYSTEM','UNLIMITED TABLESPACE','CREATE EXTERNAL JOB','CREATE PUBLIC DATABASE LINK','CREATE PUBLIC SYNONYM'))
+  AND p.grantee NOT IN (SELECT username FROM dba_users WHERE oracle_maintained='Y')
+  AND p.grantee NOT IN (SELECT role FROM dba_roles WHERE oracle_maintained='Y')
+  AND p.grantee NOT IN ('RDSADMIN','RDSSEC','RDS_DATAGUARD')
+ORDER BY status, p.grantee;
+```
+
+**M8. Object grants made directly to users**
+
+```sql
+SELECT t.grantee, t.owner, COUNT(*) grants, SUM(CASE WHEN t.grantable='YES' THEN 1 ELSE 0 END) with_grant_option
+FROM dba_tab_privs t JOIN dba_users u ON u.username = t.grantee
+WHERE u.oracle_maintained='N' AND u.username NOT IN ('RDSADMIN','RDSSEC','RDS_DATAGUARD')
+  AND t.owner NOT IN (SELECT username FROM dba_users WHERE oracle_maintained='Y')
+GROUP BY t.grantee, t.owner ORDER BY grants DESC;
+```
+
+**M9. Application objects granted to PUBLIC**
+
+```sql
+SELECT t.owner, t.table_name object_name, t.privilege
+FROM dba_tab_privs t JOIN dba_users u ON u.username = t.owner
+WHERE t.grantee='PUBLIC' AND u.oracle_maintained='N' ORDER BY 1,2;
+```
+
+**M10. Network and file packages open to PUBLIC (CIS)**
+
+```sql
+SELECT table_name package_name, privilege FROM dba_tab_privs
+WHERE grantee='PUBLIC' AND owner='SYS'
+  AND table_name IN ('UTL_FILE','UTL_HTTP','UTL_TCP','UTL_SMTP','UTL_INADDR','UTL_MAIL','DBMS_LOB','DBMS_SQL',
+                     'DBMS_XMLGEN','DBMS_JOB','DBMS_SCHEDULER','DBMS_LDAP','DBMS_CRYPTO','DBMS_JAVA');
+```
+
+On RDS, test before revoking these from PUBLIC. Some RDS automation depends on them.
+
+**M11. Database links, proxy users and directories**
+
+```sql
+SELECT owner, db_link, username, host, TO_CHAR(created,'YYYY-MM-DD') created FROM dba_db_links ORDER BY 1,2;
+SELECT proxy, client, authentication, flags FROM proxy_users ORDER BY 1,2;
+SELECT d.directory_name, d.directory_path,
+       LISTAGG(p.grantee||':'||p.privilege, ', ') WITHIN GROUP (ORDER BY p.grantee) grants
+FROM dba_directories d LEFT JOIN dba_tab_privs p ON p.table_name = d.directory_name AND p.type='DIRECTORY'
+GROUP BY d.directory_name, d.directory_path;
+```
+
+**M12. Tablespace quotas**
+
+```sql
+SELECT q.username, q.tablespace_name, ROUND(q.bytes/1048576) used_mb,
+       CASE q.max_bytes WHEN -1 THEN 'UNLIMITED' ELSE TO_CHAR(ROUND(q.max_bytes/1048576)) END quota_mb,
+       CASE WHEN q.tablespace_name IN ('SYSTEM','SYSAUX') THEN 'ATTENTION' ELSE 'OK' END status
+FROM dba_ts_quotas q JOIN dba_users u ON u.username = q.username
+WHERE u.oracle_maintained='N' ORDER BY 1;
+```
+
+**M13. Generate lock commands for dormant human accounts.** This only prints commands. Review them before you run any.
+
+```sql
+SELECT 'ALTER USER "'||username||'" ACCOUNT LOCK;  -- last login: '||NVL(TO_CHAR(last_login,'YYYY-MM-DD'),'never') command
+FROM dba_users
+WHERE oracle_maintained='N' AND account_status LIKE 'OPEN%' AND created < SYSDATE-7
+  AND username NOT IN ('RDSADMIN','RDSSEC','RDS_DATAGUARD')
+  AND NOT REGEXP_LIKE(username,'^(SVC|APP|ETL|BATCH|INT|API|SRV)_|_(SVC|APP|ETL|BATCH)$','i')
+  AND (last_login IS NULL OR last_login < SYSTIMESTAMP - INTERVAL '90' DAY);
+```
+
+**M14. Generate profile assignments**
+
+```sql
+SELECT 'ALTER USER "'||username||'" PROFILE '||
+       CASE WHEN REGEXP_LIKE(username,'^(SVC|APP|ETL|BATCH|INT|API|SRV)_|_(SVC|APP|ETL|BATCH)$','i')
+            THEN 'APP_SERVICE_PROFILE' ELSE 'HUMAN_USER_PROFILE' END||';' command
+FROM dba_users
+WHERE profile='DEFAULT' AND oracle_maintained='N' AND account_status LIKE 'OPEN%'
+  AND username NOT IN ('RDSADMIN','RDSSEC','RDS_DATAGUARD');
+```
+
+**M15. Generate commands to make schema owners schema-only.** Schema-only accounts can't log in, but their objects and jobs keep working.
+
+```sql
+SELECT 'ALTER USER "'||u.username||'" NO AUTHENTICATION;  -- owns '||
+       (SELECT COUNT(*) FROM dba_objects o WHERE o.owner = u.username)||' objects' command
+FROM dba_users u
+WHERE u.oracle_maintained='N' AND u.authentication_type='PASSWORD'
+  AND u.username NOT IN ('RDSADMIN','RDSSEC','RDS_DATAGUARD')
+  AND EXISTS (SELECT 1 FROM dba_objects o WHERE o.owner = u.username)
+  AND NOT REGEXP_LIKE(u.username,'^(SVC|APP|ETL|BATCH|INT|API|SRV)_|_(SVC|APP|ETL|BATCH)$','i');
+```
+
+## Monthly: password rotation
+
+Rotate service-account passwords on your own schedule, before they expire. An expired service account means an application outage. Human passwords expire through their profile, and you notify people before that happens.
+
+- [ ] M16 rotation status for every password account
+- [ ] M17 anything expiring in 30 days: rotate service accounts, notify humans
+- [ ] M18 close any rollover periods still open
+- [ ] Rotate the RDS master password through Secrets Manager, or confirm automatic rotation ran
+
+**M16. Rotation status**
+
+```sql
+SELECT u.username, u.profile, u.account_status,
+       TO_CHAR(u.password_change_date,'YYYY-MM-DD') last_changed, TRUNC(SYSDATE - u.password_change_date) age_days,
+       TO_CHAR(u.expiry_date,'YYYY-MM-DD') expires, TRUNC(u.expiry_date - SYSDATE) days_left, p.limit profile_life_time
+FROM dba_users u
+JOIN dba_profiles p ON p.profile = u.profile AND p.resource_name='PASSWORD_LIFE_TIME'
+WHERE u.oracle_maintained='N' AND u.authentication_type='PASSWORD'
+  AND u.username NOT IN ('RDSADMIN','RDSSEC','RDS_DATAGUARD')
+ORDER BY u.expiry_date NULLS LAST;
+```
+
+**M17. Expiring within 30 days, or already in grace**
+
+```sql
+SELECT username,
+       CASE WHEN REGEXP_LIKE(username,'^(SVC|APP|ETL|BATCH|INT|API|SRV)_|_(SVC|APP|ETL|BATCH)$','i')
+            THEN 'SERVICE - ATTENTION' ELSE 'human - notify' END account_type,
+       account_status, TO_CHAR(expiry_date,'YYYY-MM-DD') expires, TRUNC(expiry_date - SYSDATE) days_left
+FROM dba_users
+WHERE oracle_maintained='N' AND username NOT IN ('RDSADMIN','RDSSEC','RDS_DATAGUARD')
+  AND (expiry_date BETWEEN SYSDATE AND SYSDATE+30 OR account_status LIKE 'EXPIRED(GRACE)%')
+ORDER BY expiry_date;
+```
+
+**M18. Accounts in password rollover**
+
+```sql
+SELECT username, account_status, TO_CHAR(password_change_date,'YYYY-MM-DD HH24:MI') changed
+FROM dba_users WHERE account_status LIKE '%ROLLOVER%';
+```
+
+**Setup (run once)**
+
+**P1. Password verify function.** On RDS you can't create objects in SYS, so this goes through `rdsadmin`.
+
+```sql
+BEGIN
+  rdsadmin.rdsadmin_password_verify.create_verify_function(
+    p_verify_function_name => 'CORP_PW_VERIFY',
+    p_min_length => 15, p_min_uppercase => 1, p_min_lowercase => 1,
+    p_min_digits => 1, p_min_special => 1, p_disallow_username => TRUE);
+END;
+/
+```
+
+**P2. Human user profile.** Passwords expire every 90 days, the account locks after 5 failed attempts, and it auto-locks after 90 days unused.
+
+```sql
+CREATE PROFILE human_user_profile LIMIT
+  FAILED_LOGIN_ATTEMPTS 5  PASSWORD_LOCK_TIME 1/24  PASSWORD_LIFE_TIME 90  PASSWORD_GRACE_TIME 7
+  PASSWORD_REUSE_TIME 365  PASSWORD_REUSE_MAX 12  INACTIVE_ACCOUNT_TIME 90  IDLE_TIME 60
+  PASSWORD_VERIFY_FUNCTION corp_pw_verify;
+```
+
+**P3. Service account profile.** Passwords never expire on their own because you rotate them on schedule. The lockout limit is high, so one misconfigured app server can't lock production out. A 1-day rollover lets you change passwords with no downtime. Rollover needs 19c RU 19.12 or later.
+
+```sql
+CREATE PROFILE app_service_profile LIMIT
+  FAILED_LOGIN_ATTEMPTS 50  PASSWORD_LOCK_TIME 1/1440  PASSWORD_LIFE_TIME UNLIMITED  PASSWORD_GRACE_TIME UNLIMITED
+  PASSWORD_REUSE_TIME 365  PASSWORD_REUSE_MAX 12  PASSWORD_ROLLOVER_TIME 1
+  PASSWORD_VERIFY_FUNCTION corp_pw_verify;
+```
+
+**Rotating a service account with no downtime**
+
+1. Generate a new password and store it in Secrets Manager as a new version, staged as `AWSPENDING`.
+2. Change the password (P4). During rollover, both the old and the new password work.
+3. Roll the new secret out to every app server or connection pool, then promote the secret version to `AWSCURRENT`.
+4. Run D9. When there are no failed logons for that account from any app host, end rollover (P5).
+
+```sql
+-- P4. Rotate (CHANGES DATA)
+ALTER USER app_svc IDENTIFIED BY "<new password>";
+
+-- P5. End rollover early, once every app server uses the new password
+ALTER USER app_svc EXPIRE PASSWORD ROLLOVER PERIOD;
+
+-- Unlock after the app is fixed
+ALTER USER app_svc ACCOUNT UNLOCK;
+```
+
+Never rotate the RDS master password with `ALTER USER`. Use `aws rds modify-db-instance --manage-master-user-password` (Secrets Manager) or the RDS console.
+
+## Monthly: capacity planning
+
+Anything that will fill up within 90 days gets a ticket this month. On RDS, datafiles, temp files, online redo, retained archived logs and trace files all share the instance's allocated storage. Plan for both the tablespace limit and the instance limit.
+
+- [ ] M19 storage summary, compared with allocated storage and `FreeStorageSpace`
+- [ ] M20 growth rate and days until full: anything under 90 days gets a ticket
+- [ ] M21–M24: biggest consumers and reclaimable space
+- [ ] M25 archived redo volume, compared with archivelog retention hours
+- [ ] Check CPU, memory and IOPS headroom in CloudWatch (are you hitting the instance class or storage IOPS limits?)
+
+**M19. Storage summary (GB)**
+
+```sql
+SELECT (SELECT ROUND(SUM(bytes)/1073741824,1) FROM dba_data_files) datafiles_alloc_gb,
+       (SELECT ROUND(SUM(bytes)/1073741824,1) FROM dba_segments) data_used_gb,
+       (SELECT ROUND(SUM(DECODE(autoextensible,'YES',GREATEST(maxbytes,bytes),bytes))/1073741824,1) FROM dba_data_files) datafiles_max_gb,
+       (SELECT ROUND(SUM(bytes)/1073741824,1) FROM dba_temp_files) temp_gb,
+       (SELECT ROUND(SUM(bytes*members)/1073741824,1) FROM v$log) online_redo_gb,
+       (SELECT ROUND(SUM(blocks*block_size)/1073741824,1) FROM v$archived_log WHERE deleted='NO' AND dest_id=1) archlogs_on_disk_gb
+FROM dual;
+```
+
+**M20. Growth rate and days until full.** This needs the `DBA_MON` history from *One-time setup*, with a few weeks of snapshots.
+
+```sql
+SELECT tablespace_name,
+       ROUND(MAX(used_mb) KEEP (DENSE_RANK LAST ORDER BY snap_date)) used_mb_now,
+       ROUND(MAX(max_mb)  KEEP (DENSE_RANK LAST ORDER BY snap_date)) max_mb,
+       ROUND(REGR_SLOPE(used_mb, snap_date - DATE '2000-01-01'),1) mb_per_day,
+       CASE WHEN REGR_SLOPE(used_mb, snap_date - DATE '2000-01-01') > 0 THEN
+         ROUND((MAX(max_mb) KEEP (DENSE_RANK LAST ORDER BY snap_date) - MAX(used_mb) KEEP (DENSE_RANK LAST ORDER BY snap_date))
+               / REGR_SLOPE(used_mb, snap_date - DATE '2000-01-01')) END days_until_full
+FROM dba_mon.ts_usage_hist
+WHERE snap_date > SYSDATE - 90
+GROUP BY tablespace_name
+ORDER BY days_until_full NULLS LAST;
+```
+
+**M21. Top 25 segments**
+
+```sql
+SELECT owner, segment_name, partition_name, segment_type, tablespace_name, ROUND(bytes/1048576) mb
+FROM dba_segments ORDER BY bytes DESC FETCH FIRST 25 ROWS ONLY;
+```
+
+**M22. Space by schema**
+
+```sql
+SELECT owner, ROUND(SUM(bytes)/1073741824,2) gb, COUNT(*) segments
+FROM dba_segments GROUP BY owner ORDER BY gb DESC FETCH FIRST 20 ROWS ONLY;
+```
+
+**M23. Largest LOB columns (these often grow unnoticed)**
+
+```sql
+SELECT l.owner, l.table_name, l.column_name, l.securefile, ROUND(s.bytes/1048576) mb
+FROM dba_lobs l JOIN dba_segments s ON s.owner = l.owner AND s.segment_name = l.segment_name
+ORDER BY s.bytes DESC FETCH FIRST 15 ROWS ONLY;
+```
+
+**M24. Tables with reclaimable space (over 1 GB and less than half used)**
+
+```sql
+SELECT t.owner, t.table_name, ROUND(s.bytes/1048576) allocated_mb,
+       ROUND(t.num_rows*t.avg_row_len/1048576) est_data_mb,
+       ROUND(100*(1-(t.num_rows*t.avg_row_len)/NULLIF(s.bytes,0))) pct_wasted
+FROM dba_tables t
+JOIN dba_segments s ON s.owner = t.owner AND s.segment_name = t.table_name AND s.segment_type='TABLE'
+JOIN dba_users u ON u.username = t.owner
+WHERE u.oracle_maintained='N' AND s.bytes > 1073741824 AND t.num_rows IS NOT NULL
+  AND t.num_rows*t.avg_row_len < 0.5*s.bytes
+ORDER BY s.bytes - t.num_rows*t.avg_row_len DESC FETCH FIRST 15 ROWS ONLY;
+-- Reclaim in a window: ALTER TABLE x ENABLE ROW MOVEMENT; ALTER TABLE x SHRINK SPACE;  or ALTER TABLE x MOVE ONLINE;
+```
+
+**M25. Archived redo per day (30 days)**
+
+```sql
+SELECT TO_CHAR(TRUNC(first_time),'YYYY-MM-DD') day, COUNT(*) logs,
+       ROUND(SUM(blocks*block_size)/1073741824,2) gb
+FROM v$archived_log WHERE first_time > SYSDATE - 30 AND dest_id=1
+GROUP BY TRUNC(first_time) ORDER BY 1;
+```
+
+Multiply the daily GB by archivelog retention hours divided by 24. That's how much local storage the archived logs take up.
+
+**Storage actions**
+
+- **Tablespace near its max:** `ALTER DATABASE DATAFILE '<file>' AUTOEXTEND ON MAXSIZE <n>G;` Or on a bigfile tablespace, `ALTER TABLESPACE <ts> AUTOEXTEND ON MAXSIZE <n>G;`
+- **Instance storage low:** raise allocated storage, or set `MaxAllocatedStorage` to turn on storage autoscaling. Storage can only grow, and you have to wait about 6 hours between changes.
+- **IOPS-bound:** move gp2 to gp3, then tune the gp3 IOPS and throughput, or go to io1/io2 for sustained high IOPS.
+
+## Monthly: audit review
+
+Each month, confirm three things: the baseline audit policies are on, the trail is being exported and purged, and nothing unusual happened. On RDS, mixed-mode auditing is normal.
+
+- [ ] M26–M28: audit mode, enabled policies, missing baseline policies
+- [ ] M29–M31: activity, permission failures, logons by host
+- [ ] M32–M33: trail size and purge job
+- [ ] Confirm the CloudWatch `audit` log group is receiving data and has a retention period set
+
+**M26. Audit mode and parameters**
+
+```sql
+SELECT parameter, value FROM v$option WHERE parameter='Unified Auditing';
+SELECT name, value FROM v$parameter WHERE name IN ('audit_trail','audit_sys_operations');
+```
+
+**M27. Enabled policies**
+
+```sql
+SELECT policy_name, enabled_option, entity_name, success, failure
+FROM audit_unified_enabled_policies ORDER BY policy_name;
+```
+
+**M28. Baseline policies that are not enabled.** Any row here should be enabled with A1.
+
+```sql
+SELECT p.column_value missing_policy
+FROM TABLE(sys.odcivarchar2list('ORA_LOGON_FAILURES','ORA_SECURECONFIG','ORA_ACCOUNT_MGMT',
+                                'ORA_DATABASE_PARAMETER','ORA_CIS_RECOMMENDATIONS')) p
+WHERE p.column_value NOT IN (SELECT policy_name FROM audit_unified_enabled_policies);
+```
+
+**M29. Audited activity by action and by user (30 days)**
+
+```sql
+SELECT action_name, COUNT(*) events, SUM(CASE WHEN return_code <> 0 THEN 1 ELSE 0 END) failed,
+       COUNT(DISTINCT dbusername) users
+FROM unified_audit_trail WHERE event_timestamp > SYSTIMESTAMP - INTERVAL '30' DAY
+GROUP BY action_name ORDER BY events DESC FETCH FIRST 30 ROWS ONLY;
+
+SELECT dbusername, COUNT(*) events, SUM(CASE WHEN return_code <> 0 THEN 1 ELSE 0 END) failed,
+       COUNT(DISTINCT userhost) hosts, TO_CHAR(MAX(event_timestamp),'YYYY-MM-DD HH24:MI') last_event
+FROM unified_audit_trail WHERE event_timestamp > SYSTIMESTAMP - INTERVAL '30' DAY
+GROUP BY dbusername ORDER BY events DESC FETCH FIRST 30 ROWS ONLY;
+```
+
+**M30. Permission failures (30 days).** Repeated failures can mean someone is probing, or a deployment is broken.
+
+```sql
+SELECT dbusername, action_name, return_code, object_schema, object_name, COUNT(*) times,
+       TO_CHAR(MAX(event_timestamp),'MM-DD HH24:MI') last_seen
+FROM unified_audit_trail
+WHERE event_timestamp > SYSTIMESTAMP - INTERVAL '30' DAY
+  AND return_code IN (1031, 1917, 1918, 1924, 28000, 28001, 1045, 942)
+GROUP BY dbusername, action_name, return_code, object_schema, object_name
+ORDER BY times DESC FETCH FIRST 30 ROWS ONLY;
+```
+
+**M31. Successful logons by user and host (30 days).** Service accounts should log on only from known application hosts.
+
+```sql
+SELECT dbusername, userhost, client_program_name, COUNT(*) logons,
+       TO_CHAR(MAX(event_timestamp),'YYYY-MM-DD') last_logon
+FROM unified_audit_trail
+WHERE event_timestamp > SYSTIMESTAMP - INTERVAL '30' DAY AND action_name='LOGON' AND return_code = 0
+GROUP BY dbusername, userhost, client_program_name ORDER BY dbusername, logons DESC;
+```
+
+**M32. Trail size and age**
+
+```sql
+SELECT owner, segment_name, ROUND(SUM(bytes)/1048576) mb FROM dba_segments
+WHERE owner='AUDSYS' OR (owner='SYS' AND segment_name IN ('AUD$','FGA_LOG$'))
+GROUP BY owner, segment_name ORDER BY mb DESC;
+
+SELECT TO_CHAR(MIN(event_timestamp),'YYYY-MM-DD') oldest, TO_CHAR(MAX(event_timestamp),'YYYY-MM-DD HH24:MI') newest
+FROM unified_audit_trail;
+```
+
+**M33. Cleanup jobs and fine-grained policies**
+
+```sql
+SELECT job_name, job_status, audit_trail, job_frequency FROM dba_audit_mgmt_cleanup_jobs;
+SELECT object_schema, object_name, policy_name, enabled FROM dba_audit_policies ORDER BY 1,2;
+```
+
+**Setup (run once)**
+
+```sql
+-- A1. Baseline policies
+AUDIT POLICY ora_logon_failures WHENEVER NOT SUCCESSFUL;
+AUDIT POLICY ora_secureconfig;
+AUDIT POLICY ora_account_mgmt;
+AUDIT POLICY ora_database_parameter;
+AUDIT POLICY ora_cis_recommendations;
+
+-- A2. Everything your named DBA accounts do (never service accounts: far too noisy)
+CREATE AUDIT POLICY pol_priv_user_all ACTIONS ALL;
+AUDIT POLICY pol_priv_user_all BY dba_jane, dba_john;
+
+-- A3. Schema changes (DDL)
+CREATE AUDIT POLICY pol_app_ddl ACTIONS CREATE TABLE, ALTER TABLE, DROP TABLE, TRUNCATE TABLE,
+  CREATE INDEX, DROP INDEX, CREATE PROCEDURE, ALTER PROCEDURE, DROP PROCEDURE, CREATE TRIGGER, DROP TRIGGER;
+AUDIT POLICY pol_app_ddl;
+
+-- A4. Purge records older than 90 days (monthly, once they are exported to CloudWatch)
+BEGIN
+  DBMS_AUDIT_MGMT.SET_LAST_ARCHIVE_TIMESTAMP(audit_trail_type => DBMS_AUDIT_MGMT.AUDIT_TRAIL_UNIFIED,
+                                             last_archive_time => SYSTIMESTAMP - INTERVAL '90' DAY);
+  DBMS_AUDIT_MGMT.CLEAN_AUDIT_TRAIL(audit_trail_type => DBMS_AUDIT_MGMT.AUDIT_TRAIL_UNIFIED,
+                                    use_last_arch_timestamp => TRUE);
+END;
+/
+```
+
+If A4 returns ORA-01031, check the AWS documentation for the RDS-supported purge method for your engine version.
+
+## Monthly: configuration, patching and licensing
+
+The monthly config pass catches three things: falling behind on patches, paid features being used without a licence, and parameter changes that nobody tracked. Save each month's M38 output and compare it with the previous month's.
+
+- [ ] M34 your patch level, compared with the latest Release Update RDS offers (`aws rds describe-db-engine-versions`)
+- [ ] M35 components are all VALID
+- [ ] M36–M37: no unlicensed pack or option usage
+- [ ] M38–M41: compare parameters, security settings, encryption and NLS with last month
+- [ ] Review pending maintenance actions and the maintenance window
+
+**M34. Version and Release Updates applied**
+
+```sql
+SELECT banner_full FROM v$version;
+SELECT patch_id, action, status, TO_CHAR(action_time,'YYYY-MM-DD') applied, description
+FROM dba_registry_sqlpatch ORDER BY action_time DESC FETCH FIRST 10 ROWS ONLY;
+```
+
+**M35. Component status**
+
+```sql
+SELECT comp_name, version, status,
+       CASE WHEN status NOT IN ('VALID','OPTION OFF') THEN 'ATTENTION' ELSE 'OK' END check_status
+FROM dba_registry ORDER BY comp_name;
+```
+
+**M36. Paid pack and option usage (licence exposure)**
+
+```sql
+SELECT name feature, detected_usages, currently_used, TO_CHAR(last_usage_date,'YYYY-MM-DD') last_used
+FROM dba_feature_usage_statistics
+WHERE detected_usages > 0
+  AND name IN ('Automatic Workload Repository','AWR Report','ADDM','Active Session History','SQL Tuning Advisor',
+       'SQL Access Advisor','Real-Time SQL Monitoring','Partitioning (user)','Advanced Index Compression',
+       'OLTP Table Compression','Data Redaction','Transparent Data Encryption','Database Vault','Label Security',
+       'In-Memory Column Store','Diagnostic Pack','Tuning Pack','Real Application Testing','SQL Performance Analyzer')
+ORDER BY detected_usages DESC;
+```
+
+**M37. Management pack access**
+
+```sql
+SELECT name, value FROM v$parameter WHERE name='control_management_pack_access';
+```
+
+If you don't own the Diagnostics and Tuning packs (all License Included SE2 instances, and any BYOL EE without them), set this to `NONE` in the parameter group.
+
+**M38. Non-default parameters (your drift baseline)**
+
+```sql
+SELECT name, SUBSTR(value,1,100) value FROM v$parameter WHERE isdefault='FALSE' ORDER BY name;
+```
+
+**M39. Security parameters**
+
+```sql
+SELECT name, value FROM v$parameter
+WHERE name IN ('sec_case_sensitive_logon','remote_login_passwordfile','sec_max_failed_login_attempts',
+               'sec_protocol_error_further_action','global_names','resource_limit','audit_trail',
+               'sql92_security','encrypt_new_tablespaces','os_authent_prefix','remote_os_authent')
+ORDER BY name;
+```
+
+**M40. Encryption in transit and at rest**
+
+```sql
+-- Client sessions using native network encryption or TLS
+SELECT DISTINCT network_service_banner FROM v$session_connect_info
+WHERE network_service_banner LIKE '%Encryption%' OR network_service_banner LIKE '%Crypto%' OR network_service_banner LIKE '%TCPS%';
+
+-- Sessions by transport
+SELECT SYS_CONTEXT('USERENV','NETWORK_PROTOCOL') my_protocol FROM dual;
+
+-- TDE tablespaces (if the TDE option is in your option group)
+SELECT tablespace_name, encrypted FROM dba_tablespaces ORDER BY 1;
+```
+
+RDS storage encryption (KMS) can't be seen from SQL. Check it with the AWS CLI (see *AWS-side checks*).
+
+**M41. Character set and RDS configuration**
+
+```sql
+SELECT parameter, value FROM nls_database_parameters
+WHERE parameter IN ('NLS_CHARACTERSET','NLS_NCHAR_CHARACTERSET','NLS_LENGTH_SEMANTICS');
+
+-- Turn on DBMS output in your tool to see the result
+BEGIN rdsadmin.rdsadmin_util.show_configuration; END;
+/
+```
+
+## Quarterly and annual tasks
+
+The quarterly tasks prove that recovery, failover and access control actually work. A backup you haven't restored is a hope, not a backup.
+
+**Quarterly**
+
+- [ ] **Restore test.** Restore the latest snapshot, or do a point-in-time restore, to a temporary instance. Open it, run D1 and a row count on key tables, then delete it. Record how long it took against your RTO.
+- [ ] **Release Update (minor version) upgrade.** Stay within 1–2 quarters of the latest RU RDS offers. Upgrade non-prod first, run regression tests, then upgrade prod in the maintenance window. Take a manual snapshot first.
+- [ ] **Failover test.** Run `aws rds reboot-db-instance --force-failover` in a quiet window. Confirm that apps reconnect, and record how long it took.
+- [ ] **Access recertification.** Send the M1 inventory to each application or team owner for sign-off. Lock anything nobody claims.
+- [ ] **CA certificate.** Confirm the instance's certificate expires more than 6 months from now, and that client trust stores are current.
+- [ ] **Alarm review.** Tune CloudWatch alarm thresholds against real baselines, and test that the SNS notifications arrive.
+- [ ] **Patch the admin tools.** Update the bastion host OS, AWS CLI and Instant Client.
+- [ ] **Cost review.** Look for idle instances, oversized classes, unused manual snapshots and over-provisioned IOPS.
+
+**Annually**
+
+- [ ] **Major version plan.** Know your version's end-of-support date and plan the upgrade at least 6 months ahead. Rehearse on a snapshot restore.
+- [ ] **Right-sizing.** Compare 12 months of CPU, memory and IOPS against the instance class and storage type.
+- [ ] **Reserved Instances or Savings Plans.** Renew or buy for steady-state instances.
+- [ ] **Full security assessment.** Run Oracle DBSAT or a CIS benchmark scan, check the security groups and IAM policies, and do the KMS key review.
+- [ ] **DR exercise.** If you use cross-region snapshot copies, automated backup replication or a read replica, recover in the DR region end to end.
+- [ ] **Licence true-up.** Reconcile M36 output and vCPU counts with your Oracle agreement (BYOL) or confirm License Included terms.
+- [ ] **Runbook refresh.** Update this document, the contact list and the escalation paths.
+
+## Security baseline and hardening
+
+Use this as the standard every instance should meet. Each control lists the check that verifies it.
+
+| Area | Control | Verify with |
+| --- | --- | --- |
+| Network | Instance in private subnets, `PubliclyAccessible = false` | AWS-side checks |
+| Network | Security group allows 1521 (or your port) only from app subnets and the bastion, never 0.0.0.0/0 | AWS-side checks |
+| Network | Non-default listener port where policy requires it | Option/instance config |
+| In transit | SSL/TLS option (TCPS) or Native Network Encryption set to REQUIRED in the option group | M40 |
+| In transit | Current RDS CA certificate; clients trust it | AWS-side checks |
+| At rest | Storage encryption with a customer-managed KMS key; snapshots inherit it | AWS-side checks |
+| At rest | TDE for specific tablespaces only if policy requires it (it's an Advanced Security option) | M40 |
+| Identity | Named DBA accounts; master user is break-glass only, password managed in Secrets Manager | D12, M6 |
+| Identity | No default passwords on open accounts | D12 |
+| Identity | Schema owners are schema-only (`NO AUTHENTICATION`) | M15 |
+| Identity | Every user on `HUMAN_USER_PROFILE` or `APP_SERVICE_PROFILE`, with the verify function | M4, M5 |
+| Identity | Dormant accounts locked after 90 days | M2, M13 |
+| Least privilege | No `*ANY*` or admin-option privileges for app or service accounts | M7 |
+| Least privilege | Access granted through roles, not directly to users | M8 |
+| Least privilege | No application objects granted to PUBLIC | M9 |
+| Least privilege | DB links, directories and proxies reviewed and justified | M11 |
+| Auditing | Baseline unified audit policies enabled, plus DBA activity and DDL | M27, M28 |
+| Auditing | Audit and alert logs exported to CloudWatch with retention; trail purged | M32, M33 |
+| Monitoring | Failed logons and privilege changes reviewed daily | D9, D10 |
+| AWS access | IAM: least privilege on `rds:*`; MFA for console; CloudTrail on for RDS API calls | IAM review |
+| AWS access | Deletion protection on; final snapshot required | AWS-side checks |
+| Licensing | `control_management_pack_access` matches what you've bought | M37 |
+
+**Hardening commands (CHANGES DATA, review each one first)**
+
+```sql
+-- Lock an account that has a default password, or reset it
+ALTER USER <username> ACCOUNT LOCK;
+
+-- Remove a dangerous ANY privilege from an app account and give it object grants through a role instead
+REVOKE SELECT ANY TABLE FROM <app_user>;
+CREATE ROLE <app>_read_role;
+GRANT SELECT ON <owner>.<table> TO <app>_read_role;
+GRANT <app>_read_role TO <app_user>;
+
+-- Revoke an application object from PUBLIC
+REVOKE SELECT ON <owner>.<table> FROM PUBLIC;
+
+-- Drop a database link nobody needs
+DROP DATABASE LINK <link_name>;            -- as the owner, or DROP PUBLIC DATABASE LINK <name>;
+
+-- Make a schema owner schema-only
+ALTER USER <schema_owner> NO AUTHENTICATION;
+```
+
+**Responding to a suspected compromise**
+
+1. Lock the affected accounts (`ALTER USER x ACCOUNT LOCK`) and kill their sessions (I6/I9).
+2. Save the evidence: export the audit trail for the window (M29–M31 filtered by user), take a manual snapshot, and save the CloudTrail events.
+3. Rotate every credential the account could have reached, including any DB link passwords.
+4. Tighten the security group to known hosts while you investigate.
+5. Escalate through your security incident process. Don't delete anything until the security team agrees.
+
+## Backup, recovery and high availability
+
+On RDS, automated backups give you point-in-time recovery (PITR) within the retention window. Manual snapshots are kept until you delete them. You can't use RMAN to restore into the same instance. Every restore creates a new instance.
+
+**Standards**
+
+| Setting | Recommended |
+| --- | --- |
+| Backup retention | 7–35 days (prod: at least 14) |
+| Backup window | Outside peak hours and outside the maintenance window |
+| Multi-AZ | On for production |
+| Manual snapshot | Before every upgrade, parameter change needing a reboot, or major release |
+| Cross-region copy | Snapshot copy or automated backup replication, for DR |
+| Deletion protection | On |
+| Copy tags to snapshots | On |
+
+**Checks**
+
+```bash
+# Latest restorable time: should be within ~5 minutes of now
+aws rds describe-db-instances --db-instance-identifier prod-oracle-01 \
+  --query 'DBInstances[0].[LatestRestorableTime,BackupRetentionPeriod,MultiAZ,DeletionProtection]'
+
+# Recent snapshots
+aws rds describe-db-snapshots --db-instance-identifier prod-oracle-01 \
+  --query 'reverse(sort_by(DBSnapshots,&SnapshotCreateTime))[:5].[DBSnapshotIdentifier,SnapshotCreateTime,Status,SnapshotType]' --output table
+```
+
+**Procedures**
+
+```bash
+# Manual snapshot before a change
+aws rds create-db-snapshot --db-instance-identifier prod-oracle-01 \
+  --db-snapshot-identifier prod-oracle-01-pre-change-$(date +%Y%m%d)
+
+# Point-in-time restore to a NEW instance (for a restore test or to recover data)
+aws rds restore-db-instance-to-point-in-time --source-db-instance-identifier prod-oracle-01 \
+  --target-db-instance-identifier prod-oracle-01-pitr --restore-time 2026-12-01T13:00:00Z \
+  --db-subnet-group-name <subnet-group> --vpc-security-group-ids <sg-id> --no-publicly-accessible
+
+# Restore from a snapshot
+aws rds restore-db-instance-from-db-snapshot --db-instance-identifier prod-oracle-01-restore \
+  --db-snapshot-identifier <snapshot-id> --db-subnet-group-name <subnet-group> --vpc-security-group-ids <sg-id>
+```
+
+**Getting back one table or schema.** Restore to a new instance, then use Data Pump to export just what you need (`DBMS_DATAPUMP` into `DATA_PUMP_DIR`). Move the dump file across through S3 integration or a DB link, then import it into prod. Afterwards, delete the temporary instance.
+
+**Logical backups (optional, in addition to snapshots).** Run a scheduled Data Pump export of critical schemas to `DATA_PUMP_DIR`, then copy it to S3 with `rdsadmin.rdsadmin_s3_tasks.upload_to_s3`. This needs the S3\_INTEGRATION option and an IAM role.
+
+```sql
+-- Files in DATA_PUMP_DIR
+SELECT filename, filesize, mtime FROM TABLE(rdsadmin.rds_file_util.listdir('DATA_PUMP_DIR')) ORDER BY mtime DESC;
+```
+
+**Recovery objectives.** Write down your agreed RPO and RTO here, and check them against the timings from your quarterly restore test.
+
+- RPO (data loss allowed): \_\_\_\_
+- RTO (time to restore service): \_\_\_\_
+
+## User onboarding and offboarding
+
+Every account starts from a ticket that names an owner and its access through roles. Every departure ends with the account locked the same day. Replace the `<placeholders>` before you run anything.
+
+**Onboard a human user (CHANGES DATA)**
+
+```sql
+CREATE USER <jdoe> IDENTIFIED BY "<temp password>" PASSWORD EXPIRE
+  PROFILE human_user_profile DEFAULT TABLESPACE users TEMPORARY TABLESPACE temp;
+GRANT CREATE SESSION TO <jdoe>;
+GRANT <app>_read_role TO <jdoe>;            -- roles only, never direct object grants
+```
+
+**Onboard a service account (CHANGES DATA)**
+
+```sql
+CREATE USER <svc_app> IDENTIFIED BY "<generated password>"
+  PROFILE app_service_profile DEFAULT TABLESPACE users TEMPORARY TABLESPACE temp;
+GRANT CREATE SESSION TO <svc_app>;
+GRANT <app>_rw_role TO <svc_app>;
+-- Store the password in Secrets Manager; tag the secret with owner and application
+```
+
+**Onboard a schema owner that nobody logs in to (CHANGES DATA)**
+
+```sql
+CREATE USER <app_owner> NO AUTHENTICATION DEFAULT TABLESPACE <app_data> QUOTA UNLIMITED ON <app_data>;
+GRANT CREATE TABLE, CREATE VIEW, CREATE SEQUENCE, CREATE PROCEDURE, CREATE TRIGGER, CREATE SYNONYM TO <app_owner>;
+-- Deploy through a proxy if needed: ALTER USER <app_owner> GRANT CONNECT THROUGH <deployer>;
+```
+
+**Verify a new account**
+
+```sql
+SELECT username, account_status, profile, authentication_type, default_tablespace FROM dba_users WHERE username = '<JDOE>';
+SELECT granted_role FROM dba_role_privs WHERE grantee = '<JDOE>';
+SELECT privilege FROM dba_sys_privs WHERE grantee = '<JDOE>';
+```
+
+**Offboard**
+
+1. Lock the account and kill its sessions on the day they leave.
+2. Check whether it owns objects or jobs. If it does, transfer them or convert the account to schema-only. Never drop an account that owns objects without the owner's sign-off.
+3. After 30–60 days, with manager approval, drop the account.
+
+```sql
+-- Day 0 (CHANGES DATA)
+ALTER USER <jdoe> ACCOUNT LOCK;
+SELECT 'BEGIN rdsadmin.rdsadmin_util.kill(sid => '||sid||', serial => '||serial#||', method => ''IMMEDIATE''); END;' cmd
+FROM v$session WHERE username = '<JDOE>';
+
+-- What does it own?
+SELECT object_type, COUNT(*) FROM dba_objects WHERE owner = '<JDOE>' GROUP BY object_type;
+SELECT job_name FROM dba_scheduler_jobs WHERE owner = '<JDOE>';
+SELECT db_link FROM dba_db_links WHERE owner = '<JDOE>';
+SELECT grantee, privilege, table_name FROM dba_tab_privs WHERE grantor = '<JDOE>';
+
+-- Day 30–60, once approved and it owns nothing (CHANGES DATA)
+DROP USER <jdoe>;               -- add CASCADE only if the objects were approved for removal
+```
+
+## Incident response kit
+
+When someone says the database is slow, work through I1 to I5 before you change anything. Kill sessions or flush caches only with the owner's agreement, and write down what you did.
+
+**Triage order**
+
+1. Check CloudWatch and Performance Insights: CPU, `DBLoad`, `FreeableMemory`, read and write latency, and IOPS against the limit.
+2. I1: what the database is waiting on right now.
+3. I2–I4: blocking, the object being fought over, and old open transactions.
+4. I5 and I7: the sessions and SQL using the most, and their plans.
+5. Fix the cause, or kill the session as a last resort. Then record the incident.
+
+**I1. What the database is waiting on right now**
+
+```sql
+SELECT wait_class, event, COUNT(*) sessions FROM v$session
+WHERE type='USER' AND status='ACTIVE' AND wait_class <> 'Idle'
+GROUP BY wait_class, event ORDER BY sessions DESC;
+```
+
+**I2. Lock tree.** Top-level rows are the root blockers.
+
+```sql
+SELECT LPAD(' ',2*(LEVEL-1))||s.sid sid_tree, s.serial#, s.username, s.status, s.sql_id, s.event,
+       s.last_call_et secs, s.machine
+FROM v$session s
+WHERE s.sid IN (SELECT blocking_session FROM v$session WHERE blocking_session IS NOT NULL)
+   OR s.blocking_session IS NOT NULL
+CONNECT BY PRIOR s.sid = s.blocking_session
+START WITH s.blocking_session IS NULL;
+```
+
+**I3. Object being fought over**
+
+```sql
+SELECT s.sid, s.username, o.owner, o.object_name, o.object_type, s.row_wait_block#, s.row_wait_row#
+FROM v$session s JOIN dba_objects o ON o.object_id = s.row_wait_obj#
+WHERE s.blocking_session IS NOT NULL;
+```
+
+**I4. Open transactions and how old they are**
+
+```sql
+SELECT s.sid, s.serial#, s.username, s.status, s.machine, t.start_time,
+       t.used_ublk undo_blocks, t.used_urec undo_records
+FROM v$transaction t JOIN v$session s ON s.taddr = t.addr ORDER BY t.start_date;
+```
+
+**I5. Sessions using the most CPU and memory**
+
+```sql
+SELECT s.sid, s.serial#, s.username, s.sql_id,
+       ROUND(MAX(CASE WHEN n.name='CPU used by this session' THEN t.value END)/100) cpu_secs,
+       MAX(CASE WHEN n.name='session logical reads' THEN t.value END) logical_reads,
+       ROUND(MAX(CASE WHEN n.name='session pga memory' THEN t.value END)/1048576) pga_mb
+FROM v$sesstat t JOIN v$statname n ON n.statistic# = t.statistic# JOIN v$session s ON s.sid = t.sid
+WHERE s.type='USER' AND n.name IN ('CPU used by this session','session logical reads','session pga memory')
+GROUP BY s.sid, s.serial#, s.username, s.sql_id
+ORDER BY cpu_secs DESC NULLS LAST FETCH FIRST 15 ROWS ONLY;
+```
+
+**I6. Kill a session (RDS)**
+
+```sql
+BEGIN rdsadmin.rdsadmin_util.kill(sid => 123, serial => 45678, method => 'IMMEDIATE'); END;
+/
+```
+
+**I7. SQL text, current plan and plan history for a sql\_id**
+
+```sql
+SELECT sql_fulltext FROM v$sqlarea WHERE sql_id = '<sql_id>';
+SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY_CURSOR('<sql_id>', NULL, 'TYPICAL'));
+SELECT child_number, plan_hash_value, executions,
+       ROUND(elapsed_time/1e6/NULLIF(executions,0),3) secs_per_exec, TO_CHAR(last_active_time,'MM-DD HH24:MI') last_active
+FROM v$sql WHERE sql_id = '<sql_id>';
+```
+
+If you see several plan hash values with very different timings, the plan changed. Fix it with a SQL plan baseline or by gathering stats.
+
+**I8. Long operations in progress**
+
+```sql
+SELECT sid, serial#, username, opname, target, ROUND(100*sofar/NULLIF(totalwork,0),1) pct_done,
+       elapsed_seconds, time_remaining
+FROM v$session_longops WHERE sofar < totalwork AND totalwork > 0 ORDER BY elapsed_seconds DESC;
+```
+
+**I9. Every session for one user, plus kill commands to review**
+
+```sql
+SELECT sid, serial#, status, sql_id, event, logon_time, machine, program FROM v$session WHERE username = '<USER>';
+SELECT 'BEGIN rdsadmin.rdsadmin_util.kill(sid => '||sid||', serial => '||serial#||', method => ''IMMEDIATE''); END;' cmd
+FROM v$session WHERE username = '<USER>';
+```
+
+**I10. Recompile invalid objects in a schema**
+
+```sql
+BEGIN UTL_RECOMP.RECOMP_SERIAL('<SCHEMA>'); END;
+/
+```
+
+**I11. Gather stale statistics for a schema**
+
+```sql
+BEGIN DBMS_STATS.GATHER_SCHEMA_STATS(ownname => '<SCHEMA>', options => 'GATHER STALE'); END;
+/
+```
+
+**I12. Force a log switch and checkpoint**
+
+```sql
+BEGIN rdsadmin.rdsadmin_util.switch_logfile; rdsadmin.rdsadmin_util.checkpoint; END;
+/
+```
+
+**I13. Resize the redo logs.** Add larger groups, switch logs until the small groups are INACTIVE, then drop them.
+
+```sql
+BEGIN rdsadmin.rdsadmin_util.add_logfile(p_size => '2G'); END;
+/
+BEGIN rdsadmin.rdsadmin_util.drop_logfile(grp => 1); END;   -- only when that group is INACTIVE
+/
+```
+
+**I14. Flush the shared pool or buffer cache (last resort).** This causes a burst of hard parses or physical reads.
+
+```sql
+BEGIN rdsadmin.rdsadmin_util.flush_shared_pool; END;
+/
+BEGIN rdsadmin.rdsadmin_util.flush_buffer_cache; END;
+/
+```
+
+**I15. Read an alert or trace file**
+
+```sql
+SELECT filename, filesize, mtime FROM TABLE(rdsadmin.rds_file_util.listdir('BDUMP')) ORDER BY mtime DESC;
+SELECT text FROM TABLE(rdsadmin.rds_file_util.read_text_file('BDUMP', '<file name>'));
+```
+
+**Common incidents**
+
+| Symptom | Likely cause | First action |
+| --- | --- | --- |
+| ORA-00257 or archiver stuck | Storage full | Raise allocated storage; lower archivelog retention hours |
+| ORA-01653/1654 unable to extend | Tablespace at max | Raise MAXSIZE (Storage actions under Capacity) |
+| ORA-00020/12516/12519 | Hit processes/sessions limit | Kill idle sessions; raise `processes` in parameter group (reboot) |
+| ORA-28000 for an app account | Locked by failed logons | Find source host (D9), fix app secret, then unlock |
+| ORA-01555 snapshot too old | Undo too small for long queries | Raise undo retention/size; tune the long query |
+| ORA-04031 | Shared pool pressure, often no binds | Find literal SQL (W2); flush only as stopgap |
+| Sudden slowdown after deploy | Plan change or missing index | I7 plan history; W1; gather stats or pin a baseline |
+| Storage-full event from RDS | Archive logs, temp or trace growth | M19; raise storage or enable autoscaling |
+
+## AWS-side checks
+
+Some things SQL can't see: instance health, storage headroom, backups, network exposure, certificates and pending maintenance. Check them daily with the CLI, and set CloudWatch alarms so you get paged before users notice. Replace `prod-oracle-01` and the region with your own.
+
+**Daily CLI checks**
+
+```bash
+DB=prod-oracle-01; R=us-east-1
+
+# Instance status, class, storage, Multi-AZ, backup, encryption, exposure, CA cert
+aws rds describe-db-instances --region $R --db-instance-identifier $DB --query 'DBInstances[0].{
+  Status:DBInstanceStatus, Class:DBInstanceClass, Engine:EngineVersion, StorageGB:AllocatedStorage,
+  MaxStorageGB:MaxAllocatedStorage, StorageType:StorageType, Iops:Iops, MultiAZ:MultiAZ,
+  BackupDays:BackupRetentionPeriod, LatestRestorable:LatestRestorableTime, Encrypted:StorageEncrypted,
+  Public:PubliclyAccessible, DeletionProtection:DeletionProtection, CACert:CACertificateIdentifier,
+  CertExpiry:CertificateDetails.ValidTill, PendingChanges:PendingModifiedValues}'
+
+# Events in the last 24 hours (failovers, reboots, storage-full, backups)
+aws rds describe-events --region $R --source-type db-instance --source-identifier $DB --duration 1440 \
+  --query 'Events[].[Date,Message]' --output table
+
+# Pending maintenance
+aws rds describe-pending-maintenance-actions --region $R \
+  --filters Name=db-instance-id,Values=$DB --output table
+
+# Free storage, minimum over the last 24 hours (GB)
+aws cloudwatch get-metric-statistics --region $R --namespace AWS/RDS --metric-name FreeStorageSpace \
+  --dimensions Name=DBInstanceIdentifier,Value=$DB --statistics Minimum --period 86400 \
+  --start-time $(date -u -d '-1 day' +%FT%TZ) --end-time $(date -u +%FT%TZ) \
+  --query 'Datapoints[0].Minimum' | awk '{printf "%.1f GB\n", $1/1073741824}'
+```
+
+**Monthly CLI checks**
+
+```bash
+# Newer engine versions (Release Updates) available
+aws rds describe-db-engine-versions --region $R --engine oracle-ee --engine-version 19 \
+  --query 'DBEngineVersions[].EngineVersion' --output text | tr '\t' '\n' | tail -5
+
+# Security groups attached, and their inbound rules
+SG=$(aws rds describe-db-instances --region $R --db-instance-identifier $DB \
+  --query 'DBInstances[0].VpcSecurityGroups[].VpcSecurityGroupId' --output text)
+aws ec2 describe-security-groups --region $R --group-ids $SG \
+  --query 'SecurityGroups[].IpPermissions[].{Port:FromPort,CIDR:IpRanges[].CidrIp,SG:UserIdGroupPairs[].GroupId}'
+
+# Log exports enabled
+aws rds describe-db-instances --region $R --db-instance-identifier $DB \
+  --query 'DBInstances[0].EnabledCloudwatchLogsExports'
+
+# Manual snapshots older than 90 days (cost cleanup candidates)
+aws rds describe-db-snapshots --region $R --db-instance-identifier $DB --snapshot-type manual \
+  --query "DBSnapshots[?SnapshotCreateTime<'$(date -u -d '-90 day' +%F)'].[DBSnapshotIdentifier,SnapshotCreateTime]" --output table
+```
+
+Use `oracle-se2` in place of `oracle-ee` for Standard Edition 2.
+
+**Recommended CloudWatch alarms (send them all to one SNS topic)**
+
+| Metric | Alarm when | Why |
+| --- | --- | --- |
+| FreeStorageSpace | < 15% of allocated for 15 min | Storage-full stops the database |
+| CPUUtilization | > 85% for 15 min | Sustained saturation |
+| FreeableMemory | < 10% of instance RAM for 15 min | Swapping and PGA pressure |
+| SwapUsage | > 256 MB for 15 min | Memory undersized |
+| ReadLatency / WriteLatency | > 20 ms for 10 min | Storage bottleneck |
+| DiskQueueDepth | > 64 for 10 min | IOPS limit reached |
+| DatabaseConnections | > 80% of `processes` | Approaching connection limit |
+| DBLoad (Performance Insights) | > vCPU count for 15 min | More active work than CPUs |
+| ReplicaLag (if replicas) | > 300 s | Stale reads, DR risk |
+
+Also subscribe the SNS topic to RDS event categories: availability, failover, failure, low storage, maintenance, notification and recovery.
+
+## Decision guide
+
+The default action for each common finding. Deviate only with a documented reason.
+
+| Finding | Default action |
+| --- | --- |
+| Human account idle > 90 days | Lock now; drop after 30–60 more days with manager OK. Never drop an account that owns objects. |
+| Service account idle > 90 days | Ask the app owner (batch jobs can be quarterly or yearly); lock if unclaimed after 2 weeks. |
+| Schema owner accepts password logins | Make it schema-only (M15); apps connect via a service account or proxy. |
+| User on `DEFAULT` profile | Move to `HUMAN_USER_PROFILE` or `APP_SERVICE_PROFILE` (M14). |
+| `*ANY*` privilege on an app/service account | Replace with object grants through a role, then revoke. |
+| Object grants made directly to users | Wrap in a role and grant the role. |
+| App objects granted to `PUBLIC` | Revoke; grant to the role that needs them. |
+| DBA role on a non-DBA | Revoke. Named humans only; no shared DBA accounts. |
+| Default password on an open account | Change or lock today. |
+| Failed-logon burst from one app host | Stale credential after rotation: fix the app's secret before the account locks. |
+| Many usernames failing from one host | Possible password spraying: check the source, security group and VPC Flow Logs. |
+| Unexplained privilege or account change | Treat as an incident until a ticket explains it. |
+| Tablespace ≥ 85% of max | Raise MAXSIZE; size the change from `days_until_full` (M20). |
+| FreeStorageSpace < 15% | Raise allocated storage or `MaxAllocatedStorage`; check archivelog retention. |
+| Days until full < 90 | Open a ticket this month. |
+| > 12 redo switches/hour at peak | Add larger redo logs (I13), drop the small ones. |
+| Stale stats on busy tables | Gather now (I11); confirm the autotask is running. |
+| Unindexed foreign key on a busy parent | Create the index after testing in non-prod. |
+| Pack features used without a licence | Set `control_management_pack_access=NONE`; talk to licensing first. |
+| RU more than 2 quarters behind | Schedule the upgrade: non-prod first, then prod. |
+| CA certificate expires within 6 months | Plan the rotation with the app teams now. |
+| Latest restorable time > 15 min behind | Check RDS events; open an AWS support case if it doesn't recover. |
+| Restore test exceeds RTO | Escalate. Revisit the instance class, snapshot strategy or DR design. |
+
+## RDS-specific notes
+
+On RDS, AWS manages the host, so the usual SYSDBA and OS tools are replaced by `rdsadmin` packages, parameter groups and the AWS API.
+
+- **No SYSDBA or OS access.** Privileged actions go through `rdsadmin.rdsadmin_util`: kill, switch\_logfile, checkpoint, add/drop\_logfile, flush\_shared\_pool, flush\_buffer\_cache, set\_configuration and grant\_sys\_object.
+- **Grants on SYS objects** for your own schemas: `rdsadmin.rdsadmin_util.grant_sys_object(p_obj_name => 'V_$SESSION', p_grantee => 'DBA_MON', p_privilege => 'SELECT')`.
+- **Parameters** are changed in the DB parameter group, not with `ALTER SYSTEM`. Static parameters need a reboot. Use a custom group for each environment.
+- **Options** such as SSL, NNE, TDE, S3\_INTEGRATION, STATSPACK, Timezone and APEX live in the option group. Some can't be removed once they're added.
+- **Alert log:** query the `ALERTLOG` view, or read files with `rdsadmin.rds_file_util.read_text_file('BDUMP', ...)`. Trace, audit and listener files on the instance are purged after about 7 days, so export them to CloudWatch for anything you need longer.
+- **Master password:** rotate it with Secrets Manager (`--manage-master-user-password`) or the console, never with `ALTER USER`. Don't lock or drop `RDSADMIN`, `RDSSEC` or `RDS_DATAGUARD`.
+- **Archived logs** stay on local storage for `archivelog retention hours`, and they count against allocated storage.
+- **Storage** can only grow, and you have to wait about 6 hours between changes. Storage autoscaling (`MaxAllocatedStorage`) avoids storage-full outages.
+- **Restores always create a new instance.** Plan DNS or connection-string changes, or rename instances, as part of your recovery procedure.
+- **Maintenance:** OS patches and RUs are applied in the maintenance window if auto minor version upgrade is on. Many teams turn it off for prod and upgrade on their own schedule after testing.
+- **Multi-AZ failover** usually takes 60–120 seconds. Apps should connect through the RDS endpoint and retry on connection loss.
+- **Licensing:** AWR, ASH, ADDM and SQL Tuning need the Diagnostics and Tuning Packs, which means EE with BYOL. Every query in this runbook uses only V$ and DBA\_ views. Performance Insights is the AWS-side alternative. Statspack is available as an option if you need history without the packs.
+- **Version-dependent columns:** `PASSWORD_CHANGE_DATE` and `PASSWORD_ROLLOVER_TIME` need a recent 19c Release Update.
+- **Test every query on non-production first**, especially anything marked CHANGES DATA.
