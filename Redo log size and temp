@@ -416,6 +416,162 @@ FROM dba_temp_files;
 
 
 
+/* =====================================================================
+   REDO LOG RESIZE: 4 x 128 MB  ->  6 x 1 GB   (prod-oracle / VALERIDB_A)
+   ---------------------------------------------------------------------
+   WHY: The monthly ETL fills the 128 MB redo logs in about 1-3 minutes,
+   which causes "Checkpoint not complete" stalls. 6 x 1 GB gives about
+   30 minutes before a log is reused, so checkpoints finish in time.
+
+   HOW IT WORKS:
+     - Add the 6 new 1 GB groups. They get numbers 5-10.
+     - Switch logs so Oracle starts writing to the new groups.
+     - Checkpoint so the old groups go from ACTIVE to INACTIVE.
+     - Drop an old group ONLY when it is INACTIVE and ARCHIVED = YES.
+       You can never drop the CURRENT or an ACTIVE group.
+     - RDS uses Oracle-managed files, so dropping a group also removes its
+       file from disk. No OS step is needed.
+
+   ONLINE: no downtime. Run in a quiet window, not during the ETL.
+   Tip: run each step with F9 / F5 and check the output before the next.
+   ===================================================================== */
+
+
+/* ---------------------------------------------------------------------
+   STEP 0 - PRE-CHECKS (record the output for the CR)
+   --------------------------------------------------------------------- */
+
+-- 0a. Confirm you are on the right database
+SELECT name, db_unique_name, open_mode, database_role FROM v$database;
+
+-- 0b. Current redo layout (expect 4 groups x 128 MB)
+SELECT l.group#, l.thread#, l.sequence#, ROUND(l.bytes/1048576) mb,
+       l.members, l.status, l.archived, f.member file_name
+FROM v$log l JOIN v$logfile f ON f.group# = l.group#
+ORDER BY l.group#;
+
+-- 0c. No heavy activity right now (expect few or no long-running DML sessions)
+SELECT sid, username, sql_id, last_call_et secs, event
+FROM v$session
+WHERE type = 'USER' AND status = 'ACTIVE' AND username NOT IN ('RDSADMIN')
+ORDER BY last_call_et DESC;
+
+-- 0d. Recent switch rate (baseline, expect ~12/hr)
+SELECT TO_CHAR(TRUNC(first_time,'HH24'),'MM-DD HH24') hr, COUNT(*) switches
+FROM v$log_history WHERE first_time > SYSDATE - 1/4
+GROUP BY TRUNC(first_time,'HH24') ORDER BY 1;
+
+/* 0e. Before you start, outside SQL:
+       - Take a manual RDS snapshot: prod-oracle-pre-redo-resize-<yyyymmdd>
+       - Note FreeStorageSpace in CloudWatch (~1,268 GiB)                */
+
+
+/* ---------------------------------------------------------------------
+   STEP 1 - ADD 6 NEW 1 GB GROUPS
+   --------------------------------------------------------------------- */
+BEGIN
+  FOR i IN 1..6 LOOP
+    rdsadmin.rdsadmin_util.add_logfile(p_size => '1G');
+  END LOOP;
+END;
+/
+
+-- Verify: 10 groups now. New groups 5-10 at 1024 MB with status UNUSED.
+SELECT group#, ROUND(bytes/1048576) mb, members, status, archived
+FROM v$log ORDER BY group#;
+
+
+/* ---------------------------------------------------------------------
+   STEP 2 - SWITCH ONTO THE NEW GROUPS AND CLEAR THE OLD ONES
+   Run this block, then the check query. Repeat until groups 1-4 are all
+   INACTIVE with ARCHIVED = YES and CURRENT is one of groups 5-10.
+   It usually takes 1-3 runs.
+   --------------------------------------------------------------------- */
+BEGIN
+  rdsadmin.rdsadmin_util.switch_logfile;
+  rdsadmin.rdsadmin_util.switch_logfile;
+  rdsadmin.rdsadmin_util.switch_logfile;
+  rdsadmin.rdsadmin_util.switch_logfile;
+  rdsadmin.rdsadmin_util.checkpoint;
+END;
+/
+
+-- Check: what can be dropped?
+SELECT group#, ROUND(bytes/1048576) mb, status, archived,
+       CASE WHEN ROUND(bytes/1048576) = 128 AND status = 'INACTIVE' AND archived = 'YES'
+            THEN 'OK TO DROP'
+            WHEN ROUND(bytes/1048576) = 128 THEN 'WAIT - switch/checkpoint again'
+            ELSE 'new group - keep' END action
+FROM v$log ORDER BY group#;
+
+-- If an old group stays ACTIVE, wait 1-2 minutes, run the checkpoint
+-- again, then re-check:
+BEGIN rdsadmin.rdsadmin_util.checkpoint; END;
+/
+
+
+/* ---------------------------------------------------------------------
+   STEP 3 - DROP THE OLD 128 MB GROUPS (one at a time)
+   Only drop a group whose action column (Step 2 check) says OK TO DROP.
+   If a drop fails with ORA-01623 (current group) or ORA-01624 (needed
+   for crash recovery), go back to Step 2 and try again.
+   --------------------------------------------------------------------- */
+BEGIN rdsadmin.rdsadmin_util.drop_logfile(grp => 1); END;
+/
+BEGIN rdsadmin.rdsadmin_util.drop_logfile(grp => 2); END;
+/
+BEGIN rdsadmin.rdsadmin_util.drop_logfile(grp => 3); END;
+/
+BEGIN rdsadmin.rdsadmin_util.drop_logfile(grp => 4); END;
+/
+
+
+/* ---------------------------------------------------------------------
+   STEP 4 - VALIDATE
+   --------------------------------------------------------------------- */
+
+-- 4a. Expect exactly 6 groups, all 1024 MB, and no 128 MB groups left
+SELECT COUNT(*) groups, MIN(ROUND(bytes/1048576)) min_mb, MAX(ROUND(bytes/1048576)) max_mb,
+       ROUND(SUM(bytes)/1073741824,1) total_gb
+FROM v$log;
+
+SELECT l.group#, l.sequence#, ROUND(l.bytes/1048576) mb, l.status, l.archived, f.member
+FROM v$log l JOIN v$logfile f ON f.group# = l.group#
+ORDER BY l.group#;
+
+-- 4b. No errors in the alert log since the change started (last 2 hours)
+SELECT TO_CHAR(originating_timestamp,'HH24:MI:SS') at_utc, SUBSTR(message_text,1,150) msg
+FROM alertlog
+WHERE originating_timestamp > SYSTIMESTAMP - INTERVAL '2' HOUR
+  AND (message_text LIKE '%ORA-%' OR message_text LIKE '%Checkpoint not complete%'
+       OR message_text LIKE '%logfile%' OR message_text LIKE '%Log%')
+ORDER BY originating_timestamp;
+
+-- 4c. Switches still happening normally (RDS forces one every 5 min)
+SELECT TO_CHAR(first_time,'HH24:MI') at_utc, sequence#
+FROM v$log_history WHERE first_time > SYSDATE - 1/24 ORDER BY first_time;
+
+/* 4d. Outside SQL:
+       - FreeStorageSpace dropped by about 5.5 GB only
+       - Application team confirms normal activity
+       - After the Jan 1 month-end ETL: re-run the Checkpoint not complete
+         alert-log check and the switches-per-hour query. Expect no stalls.
+
+
+   ---------------------------------------------------------------------
+   ROLLBACK (only if needed; online)
+   ---------------------------------------------------------------------
+   BEGIN
+     FOR i IN 1..4 LOOP rdsadmin.rdsadmin_util.add_logfile(p_size => '128M'); END LOOP;
+   END;
+   /
+   Then repeat Steps 2-3 for the 1 GB groups (drop groups 5-10 once
+   INACTIVE and archived). The manual snapshot is the last resort.
+   ===================================================================== */
+
+
+
+
 
 
 
