@@ -35,3 +35,33 @@ SELECT t.loan_number,
 FROM intg_merg.tmp_loans_to_fix_20261007 t
 JOIN intg.loan l ON l.loan_number = t.loan_number
 ORDER BY t.loan_number;
+
+--Pull the file into Oracle:
+SELECT rdsadmin.rdsadmin_s3_tasks.download_from_s3(
+  p_bucket_name    => 'valeri-r-rds-bucket-prod',
+  p_directory_name => 'DATA_PUMP_DIR',
+  p_s3_prefix      => 'datapump/extract15412595valoans.csv')
+AS TASK_ID FROM DUAL;
+
+--Then confirm the file landed:
+SELECT filename, filesize, mtime
+FROM TABLE(rdsadmin.rds_file_util.listdir('DATA_PUMP_DIR'))
+WHERE filename LIKE 'extract15412595%';
+
+--Point the external table at the file:
+ALTER TABLE INTG_MERG.BACKUP_SF_MSU_EXTRACTLOAD_MNTHLY_EXT
+LOCATION (DATA_PUMP_DIR:'extract15412595valoans.csv');
+
+--Then check that it reads:
+SELECT COUNT(*) FROM INTG_MERG.BACKUP_SF_MSU_EXTRACTLOAD_MNTHLY_EXT;
+--Create the backup table and grant access:
+CREATE TABLE INTG_MERG.BACKUP_SALESFORCE_LOAN_20261006
+AS SELECT * FROM INTG_MERG.BACKUP_SF_MSU_EXTRACTLOAD_MNTHLY_EXT;
+
+GRANT SELECT ON INTG_MERG.BACKUP_SALESFORCE_LOAN_20261006
+TO valeri_read_only;
+
+
+--Confirm the copy matches the count from step 5:
+SELECT COUNT(*) FROM INTG_MERG.BACKUP_SALESFORCE_LOAN_20261006;
+
