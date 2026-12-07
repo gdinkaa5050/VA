@@ -1,0 +1,73 @@
+# DBA Interview Guide – VA Data Migration
+
+Score each answer 1–5 against the strong-answer notes, then total the scores to compare candidates for the Blue Bay DBA role on the VA migration program.
+
+## Candidate
+
+| Field | Value |
+| --- | --- |
+| Candidate name | |
+| Interview date | |
+| Interviewer(s) | |
+| Years of DBA experience | |
+| Current role / employer | |
+
+## Scoring scale
+
+| Score | Meaning |
+| --- | --- |
+| 5 | Expert: clear, structured, real examples, mentions validation and rollback unprompted |
+| 4 | Strong: correct and complete, minor gaps |
+| 3 | Adequate: correct basics, needs prompting for depth |
+| 2 | Weak: partial or vague, little hands-on detail |
+| 1 | No working knowledge |
+
+For any answer that sounds rehearsed, follow up with: "Tell me about a time you actually did this."
+
+## Questions
+
+| # | Requirement | Type | Question | Strong answer includes | Score (1–5) | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1a | Data migration | Scenario | You're migrating a large on-prem Oracle database to AWS RDS, and the business allows only 2 hours of downtime. How would you plan and run it? | Full load plus ongoing replication (AWS DMS with CDC, GoldenGate, or Data Pump plus incremental sync); a test migration first; data validation; cutover checklist; rollback plan | | |
+| 1b | Data migration | Direct | What's the difference between a homogeneous and a heterogeneous migration, and which tools do you use for each? | Homogeneous = same engine (Data Pump, RMAN, DMS); heterogeneous = different engine (AWS SCT plus DMS) with schema and code conversion | | |
+| 2a | AWS cloud databases | Scenario | At 2 a.m. your RDS instance's storage is almost full and CPU is at 95%. What do you do? | Find the cause (runaway query, temp space, logs); add storage or enable autoscaling; kill or tune the query; CloudWatch alarms and right-sizing afterward | | |
+| 2b | AWS cloud databases | Direct | What can't you do on RDS Oracle that you can do on-prem, and how do you work around it? | No SYS/SYSDBA, no OS or SSH access; use the master user, rdsadmin packages, parameter groups and AWS-managed backups | | |
+| 3a | SQL and DBA tools | Scenario | A developer gives you a query that takes 20 minutes. How do you find out why? | Execution plan (EXPLAIN PLAN, DBMS_XPLAN); statistics, indexes, full scans; test the fix and compare before and after | | |
+| 3b | SQL and DBA tools | Direct | Which tools do you use daily for monitoring and administration? | Named tools with real use: OEM, SQL Developer or Toad, AWR/ASH, Performance Insights, CloudWatch | | |
+| 4a | Security | Scenario | An auditor asks who accessed sensitive veteran data last month and what they did. How do you answer? | Unified Audit or FGA; role-based least privilege; privileged account reviews; logs sent to a central system | | |
+| 4b | Security | Direct | How do you protect data at rest and in transit? | TDE or KMS encryption at rest; SSL/TLS in transit; data masking in non-production | | |
+| 5a | Recovery | Scenario | Someone dropped a critical production table 30 minutes ago. How do you get it back? | On-prem: Flashback Drop or Flashback Query. RDS: point-in-time restore to a new instance, then export only the table. Never restore over production | | |
+| 5b | Recovery | Direct | What are RPO and RTO, and how do they shape your backup strategy? | RPO = acceptable data loss; RTO = acceptable recovery time; they set backup frequency, retention, and standby or Multi-AZ needs | | |
+| 6a | Performance | Scenario | Users say the app has been slow since this morning, and nothing was deployed. Where do you start? | AWR/ASH or Performance Insights; top SQL and wait events; blocking sessions; plan changes; stale statistics. Starts with data, not guesses | | |
+| 6b | Performance | Direct | What's an execution plan change, and how do you prevent a bad one? | Optimizer picks a new plan after stats or bind changes; prevent with SQL Plan Baselines, SQL Profiles and controlled stats gathering | | |
+| 7a | Troubleshooting | Scenario | The alert log shows TNS-12537 and ORA-609 errors every few seconds. What's happening and how do you investigate? | Connections closing before login completes; check the listener log for source IPs; load balancer health checks, client timeouts or firewalls; check process and session limits | | |
+| 7b | Troubleshooting | Direct | Tell me about the hardest database issue you've solved. | Clear story: problem, diagnosis, fix, and what they changed to prevent it recurring | | |
+| 8a | Communication | Scenario | A developer wants a risky change made in production today. What do you do? | Explain the risk with evidence; offer a safer path (test first, change window, rollback plan); follow change management | | |
+| 8b | Communication | Direct | How do you explain a technical outage to a non-technical manager? | Impact first, plain language, what's being done, expected resolution time, no jargon | | |
+| 9a | Federal experience (preferred) | Scenario | Developers need production data in test, and it includes veterans' personal information. How do you handle it? | Masking or subsetting; approvals; never copy raw PII or PHI | | |
+| 9b | Federal experience (preferred) | Direct | Have you worked under FISMA, NIST 800-53 or STIG requirements? What did that involve? | Specific experience: applying database STIGs, supporting ATO audits, fixing security scan findings | | |
+
+## Summary
+
+The maximum total is 90 (18 questions × 5). As a guide, 72+ (avg 4) is a strong hire, 54–71 (avg 3–4) needs discussion, and below 54 is not a fit.
+
+| Area | Score (out of 10) |
+| --- | --- |
+| Data migration | |
+| AWS cloud databases | |
+| SQL and DBA tools | |
+| Security | |
+| Recovery | |
+| Performance | |
+| Troubleshooting | |
+| Communication | |
+| Federal experience (preferred) | |
+| **Total (out of 90)** | |
+
+**Recommendation:** Strong hire / Hire / Discuss / No hire
+
+**Strengths:**
+
+**Concerns:**
+
+**Follow-up for HR:** degree, 6+ years of DBA experience, US residency, ability to obtain federal background suitability determination.
