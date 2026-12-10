@@ -28,4 +28,19 @@ WHERE d.owner IN ('INTG_MERG','VHAATGANDERD2')
   AND d.name IN ('LATEST_OPEN_SERVICERLOANS','UPSERT_MONITOR_TABLE')
   AND o.object_name IS NULL;
 
+##############
+DBA update on the REO Documents/Correspondence upload failure (ppd1):
+
+Database checks in LGYPPD1 found no issues:
+- No invalid objects in any application schema
+- The stack trace shows no ORA- or SQL errors. The NullPointerException is thrown inside ReoDocumentsCorrespondenceAction.execute() at line 170, with no DAO or JDBC call in the trace.
+
+The database didn't raise an error here, so this looks like a null value in the application code at line 170.
+
+Developers, can you please:
+1. Share the code at ReoDocumentsCorrespondenceAction.java line 170 and tell us which variable is null.
+2. If that value comes from a database lookup (document type, category, description code, REO/LIN record, or a config/parameter table), send me the table or query and I'll check the data in ppd1 and compare it with an environment where the upload works.
+3. Confirm whether the failure happens with salescontract_valid_.11M.pdf (the file in the repro steps) as well as test.pdf.
+
+The code at line 170 should also get a null check, so users see a clear message instead of a stack trace.
 
