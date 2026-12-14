@@ -627,3 +627,54 @@ WHERE grantee = USER AND table_name = 'RDS_X$DBGALERTEXT';
 /* IF STEP 1 SAYS FAILED, send me the error. There's a backup option:
    the standard Oracle view V$DIAG_ALERT_EXT reads the same alert log
    and can be granted, and I'd switch the two alert-log checks to it.   */
+
+
+
+
+
+
+/* =====================================================================
+   1. STOP THE STUCK TEST
+   ---------------------------------------------------------------------
+   First try Toad's Stop / Cancel button (red square) in the running
+   editor. If it hasn't stopped after a minute, open a NEW Toad connection
+   to PREPROD and run 1a and 1b there.
+   ===================================================================== */
+
+-- 1a. Find the stuck session (expect event "TCP Socket (KGAS)", a network wait)
+SELECT sid, serial#, username, status, event, seconds_in_wait, module
+FROM v$session
+WHERE username = 'ORACLE' AND status = 'ACTIVE'
+  AND sid <> SYS_CONTEXT('USERENV','SID');
+
+-- 1b. Kill it (use the sid and serial# from 1a)
+BEGIN rdsadmin.rdsadmin_util.kill(sid => <sid>, serial => <serial#>, method => 'IMMEDIATE'); END;
+/
+
+
+/* =====================================================================
+   2. DIAGNOSE (read-only, run in the new session)
+   ===================================================================== */
+
+-- 2a. Can the database find smtp.va.gov? Expect an IP address.
+--     ORA-24247 = no resolve permission; ORA-29257 = DNS can't find the name.
+SELECT UTL_INADDR.get_host_address('smtp.va.gov') AS smtp_ip FROM dual;
+
+-- 2b. This database's own IP address (the relay/firewall team needs it)
+SELECT UTL_INADDR.get_host_address AS db_server_ip FROM dual;
+
+/* =====================================================================
+   3. WHAT TO SEND YOUR NETWORK / EMAIL TEAM
+   ---------------------------------------------------------------------
+   "The VALERI PREPROD RDS Oracle database (IP: <db_server_ip from 2b>)
+    needs to send email through smtp.va.gov (<smtp_ip from 2a>) on TCP 25.
+    The connection hangs, so it looks blocked. Please check:
+     1. RDS security group OUTBOUND rules allow TCP 25 to <smtp_ip>
+     2. Any firewall / NACL / Transit Gateway path allows VPC -> relay on 25
+     3. The relay accepts (whitelists) mail from <db_server_ip>"
+
+   ALSO ASK THE INTG APP TEAM: the INTG schema has permission to use
+   smtp.va.gov:25 from this database. Does their email from PREPROD
+   actually work today? If it does, the path exists, and we may only
+   need the same whitelisting for our sender.
+   ===================================================================== */
