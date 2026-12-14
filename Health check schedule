@@ -28,3 +28,520 @@ FROM dba_host_aces ORDER BY host;
 SELECT privilege FROM user_sys_privs WHERE privilege IN ('CREATE JOB','CREATE PROCEDURE','CREATE TABLE')
 UNION
 SELECT privilege FROM role_sys_privs WHERE privilege IN ('CREATE JOB','CREATE PROCEDURE','CREATE TABLE');
+
+
+
+/* =====================================================================
+   VALERI PREPROD - DAILY DBA HEALTH EMAIL (runs inside the database)
+   ---------------------------------------------------------------------
+   WHAT IT DOES: A package (DBAMON) runs 17 health checks + 5 info items
+   and emails an HTML summary to dbaadmin1@va.gov and dbaadmin2@va.gov.
+   A scheduler job (DBAMON_DAILY) runs it every day at 6:00 AM Central.
+   Read-only checks. Nothing in the database is changed except the
+   DBAMON package, the DBAMON_LOG table and the job.
+   HOW TO RUN: Toad on PREPROD as ORACLE. Run each STEP with F5
+   (Run as Script) and check the Script Output tab before the next step.
+   ===================================================================== */
+
+
+/* ---------------------------------------------------------------------
+   STEP 1 - DIRECT READ GRANTS
+   WHY: Code inside a package can't use privileges that come from roles.
+   RDS's grant_sys_object gives ORACLE direct SELECT on the views the
+   checks read. Each line prints OK or the reason it failed. A failed
+   one just shows "n/a" in the email; it doesn't break anything.
+   --------------------------------------------------------------------- */
+SET SERVEROUTPUT ON
+DECLARE
+  TYPE t_list IS TABLE OF VARCHAR2(60);
+  l_objs t_list := t_list(
+    'DBA_TABLESPACE_USAGE_METRICS','DBA_TABLESPACES','DBA_DATA_FILES','DBA_TEMP_FILES',
+    'DBA_OBJECTS','DBA_USERS','DBA_USERS_WITH_DEFPWD','DBA_INDEXES','DBA_IND_PARTITIONS',
+    'DBA_SCHEDULER_JOB_RUN_DETAILS','V_$SESSION','V_$RESOURCE_LIMIT','V_$TEMPSEG_USAGE',
+    'V_$INSTANCE','V_$DATABASE','V_$LOG_HISTORY','V_$ARCHIVED_LOG','V_$UNDOSTAT',
+    'ALERTLOG','UNIFIED_AUDIT_TRAIL');
+BEGIN
+  FOR i IN 1 .. l_objs.COUNT LOOP
+    BEGIN
+      rdsadmin.rdsadmin_util.grant_sys_object(l_objs(i), USER, 'SELECT');
+      DBMS_OUTPUT.put_line('OK      ' || l_objs(i));
+    EXCEPTION WHEN OTHERS THEN
+      DBMS_OUTPUT.put_line('FAILED  ' || l_objs(i) || ' - ' || SUBSTR(SQLERRM, 1, 120));
+    END;
+  END LOOP;
+END;
+/
+
+
+/* ---------------------------------------------------------------------
+   STEP 2 - RUN LOG TABLE (one row per run, for history and troubleshooting)
+   --------------------------------------------------------------------- */
+CREATE TABLE dbamon_log (
+  run_time    TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP,
+  run_type    VARCHAR2(20),
+  status      VARCHAR2(20),
+  crit_count  NUMBER,
+  warn_count  NUMBER,
+  note        VARCHAR2(4000)
+);
+
+
+/* ---------------------------------------------------------------------
+   STEP 3 - THE PACKAGE: settings (EDIT c_from), then the code
+   --------------------------------------------------------------------- */
+CREATE OR REPLACE PACKAGE dbamon AS
+  c_env        CONSTANT VARCHAR2(30)  := 'VALERI PREPROD';
+  c_smtp_host  CONSTANT VARCHAR2(100) := 'smtp.va.gov';
+  c_smtp_port  CONSTANT PLS_INTEGER   := 25;
+  c_from       CONSTANT VARCHAR2(200) := 'valeri-dba-monitor@va.gov';   -- <== CHANGE to the approved From address
+  c_to         CONSTANT VARCHAR2(400) := 'dbaadmin1@va.gov,dbaadmin2@va.gov';
+
+  PROCEDURE send_mail (p_subject VARCHAR2, p_html CLOB);
+  PROCEDURE send_test;
+  PROCEDURE daily_report;
+END dbamon;
+/
+
+CREATE OR REPLACE PACKAGE BODY dbamon AS
+  crlf      CONSTANT VARCHAR2(2) := CHR(13) || CHR(10);
+  TYPE t_str IS TABLE OF VARCHAR2(4000);
+  g_actions CLOB;
+  g_rows    CLOB;
+  g_crit    PLS_INTEGER;
+  g_warn    PLS_INTEGER;
+  g_total   PLS_INTEGER;
+  g_na      PLS_INTEGER;
+
+  FUNCTION esc (p VARCHAR2) RETURN VARCHAR2 IS
+  BEGIN
+    RETURN REPLACE(REPLACE(REPLACE(p, '&', '&amp;'), '<', '&lt;'), '>', '&gt;');
+  END;
+
+  FUNCTION fg (p_sev VARCHAR2) RETURN VARCHAR2 IS
+  BEGIN
+    RETURN CASE p_sev WHEN 'CRITICAL' THEN '#b71c1c' WHEN 'WARNING' THEN '#e65100'
+                      WHEN 'OK' THEN '#1b5e20' ELSE '#546e7a' END;
+  END;
+
+  FUNCTION bg (p_sev VARCHAR2) RETURN VARCHAR2 IS
+  BEGIN
+    RETURN CASE p_sev WHEN 'CRITICAL' THEN '#fdecea' WHEN 'WARNING' THEN '#fff4e5'
+                      WHEN 'OK' THEN '#edf7ed' ELSE '#eceff1' END;
+  END;
+
+  FUNCTION badge (p_sev VARCHAR2) RETURN VARCHAR2 IS
+  BEGIN
+    RETURN '<span style="background:' || fg(p_sev) || ';color:#ffffff;padding:2px 6px;'
+        || 'font-size:11px;font-weight:bold;">' || p_sev || '</span>';
+  END;
+
+  FUNCTION fmt (v NUMBER) RETURN VARCHAR2 IS
+  BEGIN
+    IF v IS NULL THEN RETURN 'n/a'; END IF;
+    IF v = TRUNC(v) THEN RETURN TO_CHAR(v, 'FM999,999,999,990'); END IF;
+    RETURN TO_CHAR(v, 'FM999,999,990.0');
+  END;
+
+  FUNCTION ct_now RETURN VARCHAR2 IS
+  BEGIN
+    RETURN TO_CHAR(SYSTIMESTAMP AT TIME ZONE 'America/Chicago', 'YYYY-MM-DD HH24:MI') || ' CT';
+  END;
+
+  FUNCTION val (p_sql VARCHAR2) RETURN VARCHAR2 IS
+    v VARCHAR2(4000);
+  BEGIN
+    EXECUTE IMMEDIATE p_sql INTO v;
+    RETURN v;
+  EXCEPTION WHEN OTHERS THEN
+    RETURN 'n/a';
+  END;
+
+  -------------------------------------------------------------------- email
+  PROCEDURE send_mail (p_subject VARCHAR2, p_html CLOB) IS
+    c      UTL_SMTP.connection;
+    l_list VARCHAR2(500) := c_to || ',';
+    l_pos  PLS_INTEGER;
+    l_addr VARCHAR2(200);
+    l_len  PLS_INTEGER := DBMS_LOB.getlength(p_html);
+    l_off  PLS_INTEGER := 1;
+  BEGIN
+    c := UTL_SMTP.open_connection(c_smtp_host, c_smtp_port, tx_timeout => 30);
+    UTL_SMTP.helo(c, 'valeridb.rds.amazonaws.com');
+    UTL_SMTP.mail(c, c_from);
+    LOOP
+      l_pos := INSTR(l_list, ',');
+      EXIT WHEN l_pos = 0;
+      l_addr := TRIM(SUBSTR(l_list, 1, l_pos - 1));
+      IF l_addr IS NOT NULL THEN
+        UTL_SMTP.rcpt(c, l_addr);
+      END IF;
+      l_list := SUBSTR(l_list, l_pos + 1);
+    END LOOP;
+    UTL_SMTP.open_data(c);
+    UTL_SMTP.write_data(c, 'From: ' || c_from || crlf);
+    UTL_SMTP.write_data(c, 'To: ' || REPLACE(c_to, ',', ', ') || crlf);
+    UTL_SMTP.write_data(c, 'Subject: ' || p_subject || crlf);
+    UTL_SMTP.write_data(c, 'Date: ' || TO_CHAR(SYSTIMESTAMP, 'Dy, DD Mon YYYY HH24:MI:SS TZHTZM',
+                                               'NLS_DATE_LANGUAGE=ENGLISH') || crlf);
+    UTL_SMTP.write_data(c, 'MIME-Version: 1.0' || crlf);
+    UTL_SMTP.write_data(c, 'Content-Type: text/html; charset=UTF-8' || crlf || crlf);
+    WHILE l_off <= l_len LOOP
+      UTL_SMTP.write_raw_data(c, UTL_RAW.cast_to_raw(DBMS_LOB.substr(p_html, 8000, l_off)));
+      l_off := l_off + 8000;
+    END LOOP;
+    UTL_SMTP.close_data(c);
+    UTL_SMTP.quit(c);
+  EXCEPTION WHEN OTHERS THEN
+    BEGIN UTL_SMTP.quit(c); EXCEPTION WHEN OTHERS THEN NULL; END;
+    RAISE;
+  END send_mail;
+
+  PROCEDURE send_test IS
+  BEGIN
+    send_mail('[' || c_env || '] TEST - database email is working - ' || ct_now,
+      '<html><body style="font-family:Segoe UI,Arial,sans-serif;">' || crlf
+      || '<h3 style="color:#1b5e20;">Test email from ' || c_env || '</h3>' || crlf
+      || '<p>Database: ' || esc(val('SELECT name FROM v$database')) || '<br>'
+      || 'Sent: ' || ct_now || '</p>' || crlf
+      || '<p>If you received this, the daily DBA health email can be scheduled.</p>'
+      || '</body></html>');
+    INSERT INTO dbamon_log (run_type, status, note) VALUES ('TEST', 'SENT', 'Test email sent');
+    COMMIT;
+  END send_test;
+
+  --------------------------------------------------------------- one check
+  PROCEDURE chk (p_name VARCHAR2, p_sql VARCHAR2, p_warn NUMBER, p_crit NUMBER,
+                 p_unit VARCHAR2, p_runbook VARCHAR2, p_action VARCHAR2,
+                 p_detail VARCHAR2 DEFAULT NULL) IS
+    v     NUMBER;
+    sev   VARCHAR2(10);
+    vtxt  VARCHAR2(100);
+    thr   VARCHAR2(100);
+    err   VARCHAR2(300);
+    dtxt  VARCHAR2(4000);
+    det   t_str;
+  BEGIN
+    g_total := g_total + 1;
+    BEGIN
+      EXECUTE IMMEDIATE p_sql INTO v;
+      IF (p_warn IS NULL AND p_crit IS NULL) OR v IS NULL THEN sev := 'INFO';
+      ELSIF p_crit IS NOT NULL AND v >= p_crit THEN sev := 'CRITICAL';
+      ELSIF p_warn IS NOT NULL AND v >= p_warn THEN sev := 'WARNING';
+      ELSE sev := 'OK';
+      END IF;
+      vtxt := fmt(v) || p_unit;
+    EXCEPTION WHEN OTHERS THEN
+      sev := 'N/A'; vtxt := 'n/a'; err := SUBSTR(SQLERRM, 1, 200);
+      g_na := g_na + 1;
+    END;
+
+    IF p_warn IS NULL AND p_crit IS NULL THEN
+      thr := 'info';
+    ELSE
+      thr := TRIM(CASE WHEN p_warn IS NOT NULL THEN 'warn &ge;' || p_warn END || ' '
+               || CASE WHEN p_crit IS NOT NULL THEN 'crit &ge;' || p_crit END);
+    END IF;
+
+    IF sev IN ('CRITICAL', 'WARNING') THEN
+      IF sev = 'CRITICAL' THEN g_crit := g_crit + 1; ELSE g_warn := g_warn + 1; END IF;
+      IF p_detail IS NOT NULL THEN
+        BEGIN
+          EXECUTE IMMEDIATE p_detail BULK COLLECT INTO det;
+          FOR i IN 1 .. LEAST(det.COUNT, 5) LOOP
+            dtxt := SUBSTR(dtxt || esc(det(i)) || '<br>' || crlf, 1, 3800);
+          END LOOP;
+        EXCEPTION WHEN OTHERS THEN
+          dtxt := 'Details unavailable: ' || esc(SUBSTR(SQLERRM, 1, 150));
+        END;
+      END IF;
+      g_actions := g_actions
+        || '<div style="border-left:4px solid ' || fg(sev) || ';background:' || bg(sev)
+        || ';padding:6px 10px;margin:6px 0;">' || crlf
+        || badge(sev) || ' <b>' || esc(p_name) || '</b>: <b>' || vtxt || '</b> '
+        || '<span style="color:#607d8b;">(' || thr || ')</span><br>' || crlf
+        || '<span style="font-size:12px;">&rarr; ' || esc(p_action)
+        || ' <i>Runbook ' || esc(p_runbook) || '</i></span>' || crlf
+        || CASE WHEN dtxt IS NOT NULL THEN
+             '<div style="font-family:Consolas,monospace;font-size:11px;margin-top:4px;">' || crlf
+             || dtxt || '</div>' || crlf END
+        || '</div>' || crlf;
+    END IF;
+
+    g_rows := g_rows || '<tr>'
+      || '<td style="border:1px solid #cfd8dc;">' || esc(p_name) || '</td>'
+      || '<td style="border:1px solid #cfd8dc;background:' || bg(sev) || ';color:' || fg(sev)
+      || ';font-weight:bold;text-align:center;">' || sev || '</td>'
+      || '<td style="border:1px solid #cfd8dc;text-align:right;">' || vtxt || '</td>'
+      || '<td style="border:1px solid #cfd8dc;color:#607d8b;">' || thr || '</td>'
+      || '<td style="border:1px solid #cfd8dc;">' || esc(p_runbook)
+      || CASE WHEN err IS NOT NULL THEN ' <span style="color:#90a4ae;">' || esc(err) || '</span>' END
+      || '</td></tr>' || crlf;
+  END chk;
+
+  ------------------------------------------------------------ daily report
+  PROCEDURE daily_report IS
+    l_status  VARCHAR2(10);
+    l_subject VARCHAR2(400);
+    l_html    CLOB;
+  BEGIN
+    g_actions := NULL; g_rows := NULL;
+    g_crit := 0; g_warn := 0; g_total := 0; g_na := 0;
+
+    chk('Highest tablespace usage (% of max size)',
+        q'[SELECT NVL(ROUND(MAX(m.used_percent),1),0) FROM dba_tablespace_usage_metrics m
+           JOIN dba_tablespaces t ON t.tablespace_name = m.tablespace_name WHERE t.contents <> 'TEMPORARY']',
+        85, 90, '%', 'D4', 'Raise MAXSIZE or add space; check days until full (M20).',
+        q'[SELECT m.tablespace_name || ': ' || ROUND(m.used_percent,1) || '% of '
+                  || ROUND(m.tablespace_size*t.block_size/1073741824,1) || ' GB max'
+           FROM dba_tablespace_usage_metrics m JOIN dba_tablespaces t ON t.tablespace_name = m.tablespace_name
+           WHERE t.contents <> 'TEMPORARY' ORDER BY m.used_percent DESC FETCH FIRST 5 ROWS ONLY]');
+
+    chk('TEMP in use (% of TEMP max size)',
+        q'[SELECT NVL(ROUND(100 * (SELECT NVL(SUM(blocks),0)*8192 FROM v$tempseg_usage)
+                 / NULLIF((SELECT SUM(GREATEST(maxbytes,bytes)) FROM dba_temp_files),0),1),0) FROM dual]',
+        70, 85, '%', 'I5', 'Find the session/SQL using TEMP; tune or kill it (I5/I6).',
+        q'[SELECT s.username || ' (sid ' || s.sid || ', sql ' || u.sql_id || '): '
+                  || ROUND(u.blocks*8192/1073741824,2) || ' GB'
+           FROM v$tempseg_usage u JOIN v$session s ON s.saddr = u.session_addr
+           ORDER BY u.blocks DESC FETCH FIRST 5 ROWS ONLY]');
+
+    chk('Sessions blocked longer than 5 minutes',
+        q'[SELECT COUNT(*) FROM v$session WHERE blocking_session IS NOT NULL AND wait_time_micro > 300000000]',
+        NULL, 1, '', 'D3 / I2', 'Find the root blocker (I2); confirm with the app owner before killing (I6).',
+        q'[SELECT w.username || ' (sid ' || w.sid || ') blocked ' || ROUND(w.wait_time_micro/1e6) || 's by '
+                  || b.username || ' (sid ' || b.sid || ', ' || b.status || ', ' || b.machine || ')'
+           FROM v$session w JOIN v$session b ON b.sid = w.blocking_session
+           ORDER BY w.wait_time_micro DESC FETCH FIRST 5 ROWS ONLY]');
+
+    chk('Critical ORA- errors in alert log (24h)',
+        q'[SELECT COUNT(*) FROM alertlog WHERE originating_timestamp > SYSTIMESTAMP - INTERVAL '1' DAY
+           AND REGEXP_LIKE(message_text,'ORA-(00600|07445|00257|01652|01653|01654|04031|01578)')]',
+        NULL, 1, '', 'D6', '00257=archiver/storage, 01652-01654=space, 04031=shared pool, 00600/07445/01578=AWS case.',
+        q'[SELECT TO_CHAR(originating_timestamp,'MM-DD HH24:MI') || ' UTC  ' || SUBSTR(message_text,1,150)
+           FROM alertlog WHERE originating_timestamp > SYSTIMESTAMP - INTERVAL '1' DAY
+           AND REGEXP_LIKE(message_text,'ORA-(00600|07445|00257|01652|01653|01654|04031|01578)')
+           ORDER BY originating_timestamp DESC FETCH FIRST 5 ROWS ONLY]');
+
+    chk('''Checkpoint not complete'' in alert log (24h)',
+        q'[SELECT COUNT(*) FROM alertlog WHERE originating_timestamp > SYSTIMESTAMP - INTERVAL '1' DAY
+           AND message_text LIKE '%Checkpoint not complete%']',
+        1, 5, '', 'W8', 'Redo logs too small for the load: check switches per hour (W8) and redo sizing.',
+        q'[SELECT TO_CHAR(TRUNC(CAST(originating_timestamp AS DATE),'HH24'),'MM-DD HH24') || ':00 UTC - '
+                  || COUNT(*) || ' times'
+           FROM alertlog WHERE originating_timestamp > SYSTIMESTAMP - INTERVAL '1' DAY
+           AND message_text LIKE '%Checkpoint not complete%'
+           GROUP BY TRUNC(CAST(originating_timestamp AS DATE),'HH24')
+           ORDER BY TRUNC(CAST(originating_timestamp AS DATE),'HH24')]');
+
+    chk('Processes used (% of limit)',
+        q'[SELECT NVL(MAX(ROUND(100*current_utilization/NULLIF(TO_NUMBER(TRIM(limit_value)),0))),0)
+           FROM v$resource_limit WHERE resource_name = 'processes' AND TRIM(limit_value) <> 'UNLIMITED']',
+        80, 90, '%', 'D2', 'Kill idle sessions / fix connection leaks; raise processes in the parameter group.');
+
+    chk('Instance restarted (24h)',
+        q'[SELECT CASE WHEN MAX(startup_time) > SYSDATE - 1 THEN 1 ELSE 0 END FROM v$instance]',
+        1, NULL, '', 'D2', 'Check RDS events for the reason (reboot, failover, maintenance).');
+
+    chk('Scheduler job failures (24h)',
+        q'[SELECT COUNT(*) FROM dba_scheduler_job_run_details
+           WHERE log_date > SYSTIMESTAMP - INTERVAL '1' DAY AND status <> 'SUCCEEDED']',
+        1, NULL, '', 'D7', 'Read the job error; rerun after fixing.',
+        q'[SELECT owner || '.' || job_name || '  ' || status || ' (ORA-' || error# || ') at '
+                  || TO_CHAR(log_date,'MM-DD HH24:MI') || ' UTC'
+           FROM dba_scheduler_job_run_details
+           WHERE log_date > SYSTIMESTAMP - INTERVAL '1' DAY AND status <> 'SUCCEEDED'
+           ORDER BY log_date DESC FETCH FIRST 5 ROWS ONLY]');
+
+    chk('Invalid objects (application schemas)',
+        q'[SELECT COUNT(*) FROM dba_objects o JOIN dba_users u ON u.username = o.owner
+           WHERE o.status = 'INVALID' AND u.oracle_maintained = 'N']',
+        1, NULL, '', 'D8 / I10', 'Recompile the schema (I10); escalate if they stay invalid.',
+        q'[SELECT o.owner || ' ' || o.object_type || ': ' || COUNT(*)
+           FROM dba_objects o JOIN dba_users u ON u.username = o.owner
+           WHERE o.status = 'INVALID' AND u.oracle_maintained = 'N'
+           GROUP BY o.owner, o.object_type ORDER BY COUNT(*) DESC FETCH FIRST 5 ROWS ONLY]');
+
+    chk('Failed logons (24h)',
+        q'[SELECT COUNT(*) FROM unified_audit_trail WHERE event_timestamp > SYSTIMESTAMP - INTERVAL '1' DAY
+           AND action_name = 'LOGON' AND return_code <> 0]',
+        10, 100, '', 'D9', 'One user/one host = stale app password; many users/one host = possible password spraying.',
+        q'[SELECT dbusername || ' from ' || userhost || ' (ORA-' || return_code || '): ' || COUNT(*) || ' attempts'
+           FROM unified_audit_trail WHERE event_timestamp > SYSTIMESTAMP - INTERVAL '1' DAY
+           AND action_name = 'LOGON' AND return_code <> 0
+           GROUP BY dbusername, userhost, return_code ORDER BY COUNT(*) DESC FETCH FIRST 5 ROWS ONLY]');
+
+    chk('Accounts locked (24h)',
+        q'[SELECT COUNT(*) FROM dba_users WHERE oracle_maintained = 'N'
+           AND account_status LIKE '%LOCKED%' AND lock_date > SYSDATE - 1]',
+        1, NULL, '', 'D11', 'Confirm why each account locked; service accounts = app outage risk (D9).',
+        q'[SELECT username || '  ' || account_status || ' at ' || TO_CHAR(lock_date,'MM-DD HH24:MI') || ' UTC'
+           FROM dba_users WHERE oracle_maintained = 'N' AND account_status LIKE '%LOCKED%'
+           AND lock_date > SYSDATE - 1 ORDER BY lock_date DESC FETCH FIRST 5 ROWS ONLY]');
+
+    chk('Open accounts with password expiring in 14 days',
+        q'[SELECT COUNT(*) FROM dba_users WHERE account_status LIKE 'OPEN%' AND oracle_maintained = 'N'
+           AND expiry_date BETWEEN SYSDATE AND SYSDATE + 14]',
+        1, NULL, '', 'M17', 'Rotate service accounts before expiry; notify human users.',
+        q'[SELECT username || ' expires ' || TO_CHAR(expiry_date,'YYYY-MM-DD')
+                  || ' (' || TRUNC(expiry_date - SYSDATE) || ' days)'
+           FROM dba_users WHERE account_status LIKE 'OPEN%' AND oracle_maintained = 'N'
+           AND expiry_date BETWEEN SYSDATE AND SYSDATE + 14 ORDER BY expiry_date FETCH FIRST 5 ROWS ONLY]');
+
+    chk('Open accounts with default passwords',
+        q'[SELECT COUNT(*) FROM dba_users_with_defpwd d JOIN dba_users u ON u.username = d.username
+           WHERE u.account_status LIKE 'OPEN%']',
+        NULL, 1, '', 'D12', 'Change the password or lock the account today.',
+        q'[SELECT d.username FROM dba_users_with_defpwd d JOIN dba_users u ON u.username = d.username
+           WHERE u.account_status LIKE 'OPEN%' FETCH FIRST 5 ROWS ONLY]');
+
+    chk('Unusable indexes / partitions',
+        q'[SELECT (SELECT COUNT(*) FROM dba_indexes WHERE status = 'UNUSABLE')
+                + (SELECT COUNT(*) FROM dba_ind_partitions WHERE status = 'UNUSABLE') FROM dual]',
+        1, NULL, '', 'W5', 'ALTER INDEX ... REBUILD ONLINE in a quiet window.',
+        q'[SELECT owner || '.' || index_name FROM dba_indexes WHERE status = 'UNUSABLE'
+           UNION ALL
+           SELECT index_owner || '.' || index_name || ' partition ' || partition_name
+           FROM dba_ind_partitions WHERE status = 'UNUSABLE']');
+
+    chk('Redo log switches in busiest hour (24h)',
+        q'[SELECT NVL(MAX(c),0) FROM (SELECT COUNT(*) c FROM v$log_history
+           WHERE first_time > SYSDATE - 1 GROUP BY TRUNC(first_time,'HH24'))]',
+        13, 30, '/hr', 'W8', '12/hr is the RDS baseline. Higher = redo logs too small for the load.',
+        q'[SELECT TO_CHAR(TRUNC(first_time,'HH24'),'MM-DD HH24') || ':00 UTC - ' || COUNT(*) || ' switches'
+           FROM v$log_history WHERE first_time > SYSDATE - 1
+           GROUP BY TRUNC(first_time,'HH24') HAVING COUNT(*) > 12 ORDER BY TRUNC(first_time,'HH24')]');
+
+    chk('User SQL running longer than 30 minutes',
+        q'[SELECT COUNT(*) FROM v$session WHERE type = 'USER' AND status = 'ACTIVE' AND last_call_et > 1800
+           AND username IS NOT NULL AND username NOT IN ('RDSADMIN','SYS')]',
+        1, NULL, '', 'D3', 'Check the plan (I7); confirm with the owner whether it is expected.',
+        q'[SELECT username || ' (sid ' || sid || ', sql ' || sql_id || ') ' || ROUND(last_call_et/60) || ' min, '
+                  || event
+           FROM v$session WHERE type = 'USER' AND status = 'ACTIVE' AND last_call_et > 1800
+           AND username IS NOT NULL AND username NOT IN ('RDSADMIN','SYS')
+           ORDER BY last_call_et DESC FETCH FIRST 5 ROWS ONLY]');
+
+    chk('Undo errors ORA-01555 / no space (24h)',
+        q'[SELECT NVL(SUM(ssolderrcnt + nospaceerrcnt),0) FROM v$undostat WHERE begin_time > SYSDATE - 1]',
+        1, NULL, '', 'D5', 'Undo too small for the longest query: raise undo retention/size or tune the query.');
+
+    -- info only (no alert)
+    chk('Instance uptime (days)', q'[SELECT ROUND(MAX(SYSDATE - startup_time),1) FROM v$instance]',
+        NULL, NULL, ' d', 'D2', NULL);
+    chk('User sessions now', q'[SELECT COUNT(*) FROM v$session WHERE type = 'USER']',
+        NULL, NULL, '', 'D2', NULL);
+    chk('Datafiles allocated (GB)', q'[SELECT ROUND(SUM(bytes)/1073741824,1) FROM dba_data_files]',
+        NULL, NULL, ' GB', 'M19', NULL);
+    chk('TEMP files allocated (GB)', q'[SELECT ROUND(NVL(SUM(bytes),0)/1073741824,1) FROM dba_temp_files]',
+        NULL, NULL, ' GB', 'M19', NULL);
+    chk('Redo generated (24h, GB)',
+        q'[SELECT ROUND(NVL(SUM(blocks*block_size),0)/1073741824,1) FROM v$archived_log
+           WHERE dest_id = 1 AND first_time > SYSDATE - 1]',
+        NULL, NULL, ' GB', 'M25', NULL);
+
+    l_status  := CASE WHEN g_crit > 0 THEN 'CRITICAL' WHEN g_warn > 0 THEN 'WARNING' ELSE 'OK' END;
+    l_subject := '[' || c_env || '][' || l_status || '] ' || g_crit || ' critical, ' || g_warn
+              || ' warnings - Daily DBA Health - ' || ct_now;
+
+    l_html := '<html><body style="font-family:Segoe UI,Arial,sans-serif;color:#263238;font-size:13px;">' || crlf
+      || '<table width="100%" cellpadding="10" cellspacing="0" style="background:' || fg(l_status) || ';color:#ffffff;">'
+      || '<tr><td><div style="font-size:18px;font-weight:bold;">Daily DBA Health: ' || l_status || '</div>'
+      || '<div style="font-size:12px;">' || c_env || ' &middot; ' || g_crit || ' critical, ' || g_warn
+      || ' warnings &middot; ' || ct_now || '</div></td></tr></table>' || crlf
+      || '<p style="font-size:12px;color:#455a64;">Database ' || esc(val('SELECT name FROM v$database'))
+      || ' &middot; Oracle ' || esc(val('SELECT version_full FROM v$instance'))
+      || ' &middot; up since ' || esc(val(q'[SELECT TO_CHAR(startup_time,'YYYY-MM-DD HH24:MI') FROM v$instance]'))
+      || ' UTC</p>' || crlf
+      || '<h3 style="margin:14px 0 6px 0;">Action needed</h3>' || crlf;
+
+    IF g_actions IS NULL THEN
+      l_html := l_html || '<div style="background:#edf7ed;padding:8px;">Nothing needs action. All checks passed.</div>' || crlf;
+    ELSE
+      l_html := l_html || g_actions;
+    END IF;
+
+    l_html := l_html
+      || '<h3 style="margin:16px 0 6px 0;">All checks</h3>' || crlf
+      || '<table cellpadding="5" cellspacing="0" style="border-collapse:collapse;font-size:12px;">' || crlf
+      || '<tr style="background:#37474f;color:#ffffff;"><th align="left">Check</th><th>Status</th>'
+      || '<th>Value</th><th>Threshold</th><th align="left">Runbook</th></tr>' || crlf
+      || g_rows || '</table>' || crlf
+      || '<p style="font-size:11px;color:#607d8b;">' || g_total || ' checks, ' || g_na
+      || ' not available (n/a = no access or no data). Runbook IDs refer to the Oracle RDS DBA Runbook.<br>'
+      || 'Sent by job DBAMON_DAILY from ' || c_env || '. Read-only checks.</p>' || crlf
+      || '</body></html>';
+
+    send_mail(l_subject, l_html);
+    INSERT INTO dbamon_log (run_type, status, crit_count, warn_count, note)
+    VALUES ('DAILY', l_status, g_crit, g_warn, 'Email sent; ' || g_na || ' checks n/a');
+    COMMIT;
+  EXCEPTION WHEN OTHERS THEN
+    DECLARE l_err VARCHAR2(4000) := SUBSTR(SQLERRM || ' ' || DBMS_UTILITY.format_error_backtrace, 1, 4000);
+    BEGIN
+      INSERT INTO dbamon_log (run_type, status, note) VALUES ('DAILY', 'FAILED', l_err);
+      COMMIT;
+    END;
+    RAISE;
+  END daily_report;
+
+END dbamon;
+/
+
+-- Check it compiled: expect VALID for both. If INVALID, run: SHOW ERRORS PACKAGE BODY dbamon
+SELECT object_name, object_type, status FROM user_objects WHERE object_name = 'DBAMON';
+
+
+/* ---------------------------------------------------------------------
+   STEP 4 - SEND A TEST EMAIL (both DBAs should receive it within minutes)
+   --------------------------------------------------------------------- */
+BEGIN dbamon.send_test; END;
+/
+
+
+/* ---------------------------------------------------------------------
+   STEP 5 - RUN THE DAILY REPORT ONCE NOW (check the email looks right)
+   --------------------------------------------------------------------- */
+BEGIN dbamon.daily_report; END;
+/
+
+SELECT run_time, run_type, status, crit_count, warn_count, note
+FROM dbamon_log ORDER BY run_time DESC;
+
+
+/* ---------------------------------------------------------------------
+   STEP 6 - SCHEDULE IT: every day 6:00 AM Central (handles daylight saving)
+   Only run this after Steps 4 and 5 emails arrived.
+   --------------------------------------------------------------------- */
+BEGIN
+  DBMS_SCHEDULER.create_job(
+    job_name        => 'DBAMON_DAILY',
+    job_type        => 'PLSQL_BLOCK',
+    job_action      => 'BEGIN dbamon.daily_report; END;',
+    start_date      => TO_TIMESTAMP_TZ(TO_CHAR(SYSDATE + 1, 'YYYY-MM-DD') || ' 06:00 America/Chicago',
+                                       'YYYY-MM-DD HH24:MI TZR'),
+    repeat_interval => 'FREQ=DAILY;BYHOUR=6;BYMINUTE=0;BYSECOND=0',
+    enabled         => TRUE,
+    comments        => 'Daily DBA health email to the DBA team');
+END;
+/
+
+-- Verify the schedule
+SELECT job_name, enabled, state, next_run_date FROM user_scheduler_jobs WHERE job_name = 'DBAMON_DAILY';
+
+
+/* ---------------------------------------------------------------------
+   USEFUL LATER
+   --------------------------------------------------------------------- */
+-- Run history / errors
+-- SELECT * FROM dbamon_log ORDER BY run_time DESC;
+-- SELECT log_date, status, error#, additional_info FROM user_scheduler_job_run_details
+--  WHERE job_name = 'DBAMON_DAILY' ORDER BY log_date DESC;
+-- Run on demand:   BEGIN DBMS_SCHEDULER.run_job('DBAMON_DAILY'); END;
+-- Pause:           BEGIN DBMS_SCHEDULER.disable('DBAMON_DAILY'); END;
+
+/* ROLLBACK (removes everything this script created)
+   BEGIN DBMS_SCHEDULER.drop_job('DBAMON_DAILY'); END;
+   /
+   DROP PACKAGE dbamon;
+   DROP TABLE dbamon_log PURGE;
+*/
