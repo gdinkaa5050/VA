@@ -592,3 +592,38 @@ END;
    - UNIFIED_AUDIT_TRAIL: probably points to AUDSYS (not SYS), so it says
      SKIPPED. The "Failed logons" check will show n/a in the email. The
      other 21 checks are unaffected.                                     */
+
+
+
+
+
+/* =====================================================================
+   GRANT THE REAL ALERT LOG VIEW + CONFIRM
+   ---------------------------------------------------------------------
+   WHY: ALERTLOG is a nickname for SYS.RDS_X$DBGALERTEXT. Granting the
+   real SYS view makes the alert-log checks work inside the package
+   ("Critical ORA- errors" and "Checkpoint not complete").
+   UNIFIED_AUDIT_TRAIL belongs to AUDSYS, which RDS can't grant, so the
+   "Failed logons" check shows n/a. The other 21 checks are unaffected.
+   RUN AS: ORACLE on PREPROD, F5.
+   ===================================================================== */
+
+SET SERVEROUTPUT ON
+
+-- 1. Grant the real alert log view
+BEGIN
+  rdsadmin.rdsadmin_util.grant_sys_object('RDS_X$DBGALERTEXT', USER, 'SELECT');
+  DBMS_OUTPUT.put_line('OK  ALERTLOG -> SYS.RDS_X$DBGALERTEXT granted');
+EXCEPTION WHEN OTHERS THEN
+  DBMS_OUTPUT.put_line('FAILED  ' || SUBSTR(SQLERRM, 1, 200));
+END;
+/
+
+-- 2. Confirm the grant is there (expect 1 row: SYS RDS_X$DBGALERTEXT SELECT)
+SELECT owner, table_name, privilege
+FROM dba_tab_privs
+WHERE grantee = USER AND table_name = 'RDS_X$DBGALERTEXT';
+
+/* IF STEP 1 SAYS FAILED, send me the error. There's a backup option:
+   the standard Oracle view V$DIAG_ALERT_EXT reads the same alert log
+   and can be granted, and I'd switch the two alert-log checks to it.   */
