@@ -545,3 +545,50 @@ SELECT job_name, enabled, state, next_run_date FROM user_scheduler_jobs WHERE jo
    DROP PACKAGE dbamon;
    DROP TABLE dbamon_log PURGE;
 */
+
+
+
+/* =====================================================================
+   FIX THE 2 FAILED GRANTS (ALERTLOG, UNIFIED_AUDIT_TRAIL)
+   ---------------------------------------------------------------------
+   WHY: Both names are public synonyms. grant_sys_object needs the REAL
+   object the synonym points to, and it only works for objects owned by
+   SYS. Query 1 shows where each one points. Block 2 grants the real
+   object if it's a SYS object. The package code doesn't change, because
+   it keeps using the synonym names.
+   RUN AS: ORACLE on PREPROD, F5. Screenshot both outputs.
+   ===================================================================== */
+
+-- 1. Where do the synonyms point?
+SELECT owner, synonym_name, table_owner, table_name
+FROM dba_synonyms
+WHERE synonym_name IN ('ALERTLOG','UNIFIED_AUDIT_TRAIL');
+
+-- 2. Grant the real object when SYS owns it (prints OK / SKIPPED / FAILED)
+SET SERVEROUTPUT ON
+BEGIN
+  FOR s IN (SELECT synonym_name, table_owner, table_name
+            FROM dba_synonyms
+            WHERE synonym_name IN ('ALERTLOG','UNIFIED_AUDIT_TRAIL')) LOOP
+    IF s.table_owner = 'SYS' THEN
+      BEGIN
+        rdsadmin.rdsadmin_util.grant_sys_object(s.table_name, USER, 'SELECT');
+        DBMS_OUTPUT.put_line('OK       ' || s.synonym_name || ' -> SYS.' || s.table_name);
+      EXCEPTION WHEN OTHERS THEN
+        DBMS_OUTPUT.put_line('FAILED   ' || s.synonym_name || ' -> SYS.' || s.table_name
+                             || ' - ' || SUBSTR(SQLERRM, 1, 120));
+      END;
+    ELSE
+      DBMS_OUTPUT.put_line('SKIPPED  ' || s.synonym_name || ' -> ' || s.table_owner || '.'
+                           || s.table_name || ' (not owned by SYS; RDS cannot grant it)');
+    END IF;
+  END LOOP;
+END;
+/
+
+/* WHAT TO EXPECT
+   - ALERTLOG: probably points to a SYS view, so it should say OK. The alert
+     log checks (critical ORA- errors, Checkpoint not complete) will then work.
+   - UNIFIED_AUDIT_TRAIL: probably points to AUDSYS (not SYS), so it says
+     SKIPPED. The "Failed logons" check will show n/a in the email. The
+     other 21 checks are unaffected.                                     */
