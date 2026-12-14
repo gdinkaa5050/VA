@@ -1,0 +1,30 @@
+/* =====================================================================
+   PREPROD READINESS CHECK FOR IN-DATABASE EMAIL ALERTS
+   ---------------------------------------------------------------------
+   WHY: Before I build the alert script, I need to know your database
+   version, name and time zone, and whether the database is allowed to
+   send email (UTL_SMTP package + network permission). All read-only.
+   Run each query in Toad on PREPROD and screenshot the results.
+   ===================================================================== */
+
+-- 1. Database name, version and time zone
+SELECT d.name db_name, i.instance_name, i.version_full, d.open_mode,
+       (SELECT dbtimezone FROM dual) db_timezone,
+       TO_CHAR(SYSTIMESTAMP,'YYYY-MM-DD HH24:MI TZR') db_time_now
+FROM v$database d CROSS JOIN v$instance i;
+
+-- 2. Who I'm logged in as (should be the master user)
+SELECT USER logged_in_as FROM dual;
+
+-- 3. Is the email package available? (expect UTL_SMTP, VALID)
+SELECT owner, object_name, status FROM dba_objects
+WHERE object_name IN ('UTL_SMTP','UTL_MAIL','DBMS_NETWORK_ACL_ADMIN') AND object_type = 'PACKAGE';
+
+-- 4. Does any network permission (ACL) already exist? (no rows is fine)
+SELECT host, lower_port, upper_port, principal, privilege
+FROM dba_host_aces ORDER BY host;
+
+-- 5. Can I create scheduled jobs? (expect CREATE JOB)
+SELECT privilege FROM user_sys_privs WHERE privilege IN ('CREATE JOB','CREATE PROCEDURE','CREATE TABLE')
+UNION
+SELECT privilege FROM role_sys_privs WHERE privilege IN ('CREATE JOB','CREATE PROCEDURE','CREATE TABLE');
