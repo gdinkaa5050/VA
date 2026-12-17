@@ -678,3 +678,96 @@ SELECT UTL_INADDR.get_host_address AS db_server_ip FROM dual;
    actually work today? If it does, the path exists, and we may only
    need the same whitelisting for our sender.
    ===================================================================== */
+
+
+
+
+
+
+
+--undo step 1 2 3
+/* =====================================================================
+   UNDO STEPS 1, 2 AND 3 - REMOVE THE DBAMON SETUP FROM PREPROD
+   ---------------------------------------------------------------------
+   WHY: Removes everything the health-check setup created, in reverse
+   order: the package (Step 3), the log table (Step 2), then the read
+   grants (Step 1). Your data and other objects aren't touched.
+   Each part prints OK / NOT FOUND, so it's safe to run more than once.
+   RUN AS: ORACLE on PREPROD, F5 (Run as Script).
+   ===================================================================== */
+
+SET SERVEROUTPUT ON
+
+-- 0. Make sure no test email session is still hanging (expect no rows).
+--    If a row shows "TCP Socket (KGAS)", kill it first:
+--    BEGIN rdsadmin.rdsadmin_util.kill(sid => <sid>, serial => <serial#>, method => 'IMMEDIATE'); END;
+SELECT sid, serial#, status, event, seconds_in_wait
+FROM v$session
+WHERE username = 'ORACLE' AND event = 'TCP Socket (KGAS)';
+
+
+-- 1. Remove the scheduled job, in case Step 6 was ever run
+BEGIN
+  DBMS_SCHEDULER.drop_job('DBAMON_DAILY', force => TRUE);
+  DBMS_OUTPUT.put_line('OK         job DBAMON_DAILY dropped');
+EXCEPTION WHEN OTHERS THEN
+  DBMS_OUTPUT.put_line('NOT FOUND  job DBAMON_DAILY (never scheduled)');
+END;
+/
+
+
+-- 2. UNDO STEP 3 - drop the package (spec + body)
+BEGIN
+  EXECUTE IMMEDIATE 'DROP PACKAGE dbamon';
+  DBMS_OUTPUT.put_line('OK         package DBAMON dropped');
+EXCEPTION WHEN OTHERS THEN
+  DBMS_OUTPUT.put_line('NOT FOUND  package DBAMON - ' || SUBSTR(SQLERRM, 1, 100));
+END;
+/
+
+
+-- 3. UNDO STEP 2 - drop the log table
+BEGIN
+  EXECUTE IMMEDIATE 'DROP TABLE dbamon_log PURGE';
+  DBMS_OUTPUT.put_line('OK         table DBAMON_LOG dropped');
+EXCEPTION WHEN OTHERS THEN
+  DBMS_OUTPUT.put_line('NOT FOUND  table DBAMON_LOG - ' || SUBSTR(SQLERRM, 1, 100));
+END;
+/
+
+
+-- 4. UNDO STEP 1 - revoke the read grants (including the alert log one)
+DECLARE
+  TYPE t_list IS TABLE OF VARCHAR2(60);
+  l_objs t_list := t_list(
+    'DBA_TABLESPACE_USAGE_METRICS','DBA_TABLESPACES','DBA_DATA_FILES','DBA_TEMP_FILES',
+    'DBA_OBJECTS','DBA_USERS','DBA_USERS_WITH_DEFPWD','DBA_INDEXES','DBA_IND_PARTITIONS',
+    'DBA_SCHEDULER_JOB_RUN_DETAILS','V_$SESSION','V_$RESOURCE_LIMIT','V_$TEMPSEG_USAGE',
+    'V_$INSTANCE','V_$DATABASE','V_$LOG_HISTORY','V_$ARCHIVED_LOG','V_$UNDOSTAT',
+    'RDS_X$DBGALERTEXT');
+BEGIN
+  FOR i IN 1 .. l_objs.COUNT LOOP
+    BEGIN
+      rdsadmin.rdsadmin_util.revoke_sys_object(l_objs(i), USER, 'SELECT');
+      DBMS_OUTPUT.put_line('OK         revoked ' || l_objs(i));
+    EXCEPTION WHEN OTHERS THEN
+      DBMS_OUTPUT.put_line('NOT FOUND  ' || l_objs(i) || ' - ' || SUBSTR(SQLERRM, 1, 100));
+    END;
+  END LOOP;
+END;
+/
+
+
+-- 5. VERIFY - all three queries should return NO ROWS
+SELECT object_name, object_type FROM user_objects
+WHERE object_name IN ('DBAMON','DBAMON_LOG');
+
+SELECT job_name FROM user_scheduler_jobs WHERE job_name = 'DBAMON_DAILY';
+
+SELECT owner, table_name, privilege FROM dba_tab_privs
+WHERE grantee = USER AND owner = 'SYS'
+  AND table_name IN ('DBA_TABLESPACE_USAGE_METRICS','DBA_TABLESPACES','DBA_DATA_FILES',
+      'DBA_TEMP_FILES','DBA_OBJECTS','DBA_USERS','DBA_USERS_WITH_DEFPWD','DBA_INDEXES',
+      'DBA_IND_PARTITIONS','DBA_SCHEDULER_JOB_RUN_DETAILS','V_$SESSION','V_$RESOURCE_LIMIT',
+      'V_$TEMPSEG_USAGE','V_$INSTANCE','V_$DATABASE','V_$LOG_HISTORY','V_$ARCHIVED_LOG',
+      'V_$UNDOSTAT','RDS_X$DBGALERTEXT');
