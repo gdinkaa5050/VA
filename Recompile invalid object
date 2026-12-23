@@ -1,0 +1,106 @@
+-- Run as script: SQL*Plus @file, or F5 in Toad/SQL Developer
+SET SERVEROUTPUT ON SIZE UNLIMITED
+SET DEFINE OFF
+SET LINESIZE 200
+SET PAGESIZE 500
+WHENEVER SQLERROR EXIT FAILURE
+SPOOL recompile_invalid_prod.log
+
+PROMPT STEP 1: Confirm database and user
+SELECT SYS_CONTEXT('USERENV','DB_NAME')  db_name,
+       SYS_CONTEXT('USERENV','CON_NAME') con_name,
+       USER run_as,
+       TO_CHAR(SYSDATE,'YYYY-MM-DD HH24:MI:SS') run_time
+FROM   dual;
+
+PROMPT STEP 2: Baseline of all invalid objects
+SELECT owner, object_type, object_name,
+       TO_CHAR(last_ddl_time,'YYYY-MM-DD HH24:MI') last_ddl
+FROM   dba_objects
+WHERE  status = 'INVALID'
+ORDER  BY owner, object_type, object_name;
+
+PROMPT STEP 3: Sessions using the target objects
+SELECT DISTINCT s.inst_id, s.sid, s.serial#, s.username,
+       s.status, a.owner, a.object
+FROM   gv$access a
+JOIN   gv$session s ON s.inst_id = a.inst_id AND s.sid = a.sid
+JOIN   dba_objects o ON o.owner = a.owner AND o.object_name = a.object
+WHERE  o.status = 'INVALID'
+AND    o.object_type IN ('VIEW','PROCEDURE')
+AND    o.owner IN ('INTG_MERG','TESTREPO','VHAATGANDERD2');
+
+PROMPT STEP 4: Stop here if any of those sessions is active
+DECLARE
+  v_cnt NUMBER;
+BEGIN
+  SELECT COUNT(*) INTO v_cnt
+  FROM   gv$access a
+  JOIN   gv$session s ON s.inst_id = a.inst_id AND s.sid = a.sid
+  JOIN   dba_objects o ON o.owner = a.owner AND o.object_name = a.object
+  WHERE  o.status = 'INVALID'
+  AND    o.object_type IN ('VIEW','PROCEDURE')
+  AND    o.owner IN ('INTG_MERG','TESTREPO','VHAATGANDERD2')
+  AND    s.status = 'ACTIVE'
+  AND    NOT (s.sid = SYS_CONTEXT('USERENV','SID')
+              AND s.inst_id = SYS_CONTEXT('USERENV','INSTANCE'));
+  IF v_cnt > 0 THEN
+    RAISE_APPLICATION_ERROR(-20001,'Objects in use. Nothing recompiled.');
+  END IF;
+  DBMS_OUTPUT.PUT_LINE('No active sessions. Continuing.');
+END;
+/
+
+PROMPT STEP 5: Recompile invalid views, then procedures
+BEGIN
+  FOR r IN (
+    SELECT owner, object_type, object_name
+    FROM   dba_objects
+    WHERE  status = 'INVALID'
+    AND    owner IN ('INTG_MERG','TESTREPO','VHAATGANDERD2')
+    AND    object_type IN ('VIEW','PROCEDURE')
+    ORDER  BY DECODE(object_type,'VIEW',1,2), owner, object_name
+  ) LOOP
+    BEGIN
+      EXECUTE IMMEDIATE 'ALTER '||r.object_type||' "'||r.owner||'"."'
+                        ||r.object_name||'" COMPILE';
+      DBMS_OUTPUT.PUT_LINE('DONE   '||r.owner||'.'||r.object_name);
+    EXCEPTION WHEN OTHERS THEN
+      DBMS_OUTPUT.PUT_LINE('FAILED '||r.owner||'.'||r.object_name
+                           ||': '||SQLERRM);
+    END;
+  END LOOP;
+END;
+/
+
+PROMPT STEP 6: All objects still invalid (compare with step 2)
+SELECT owner, object_type, object_name
+FROM   dba_objects
+WHERE  status = 'INVALID'
+ORDER  BY owner, object_type, object_name;
+
+PROMPT STEP 7: Errors for target objects still invalid
+SELECT e.owner, e.name, e.type, e.line, e.text
+FROM   dba_errors e
+JOIN   dba_objects o ON o.owner = e.owner AND o.object_name = e.name
+                    AND o.object_type = e.type
+WHERE  o.status = 'INVALID'
+AND    e.owner IN ('INTG_MERG','TESTREPO','VHAATGANDERD2')
+ORDER  BY e.owner, e.name, e.sequence;
+
+PROMPT STEP 8: Missing or invalid dependencies
+SELECT d.owner, d.name, d.referenced_owner, d.referenced_name,
+       d.referenced_type, d.referenced_link_name,
+       NVL(r.status,'MISSING') ref_status
+FROM   dba_dependencies d
+JOIN   dba_objects o ON o.owner = d.owner AND o.object_name = d.name
+                    AND o.object_type = d.type
+LEFT JOIN dba_objects r ON r.owner = d.referenced_owner
+                       AND r.object_name = d.referenced_name
+                       AND r.object_type = d.referenced_type
+WHERE  o.status = 'INVALID'
+AND    d.owner IN ('INTG_MERG','TESTREPO','VHAATGANDERD2')
+AND    (r.status IS NULL OR r.status <> 'VALID')
+ORDER  BY d.owner, d.name;
+
+SPOOL OFF
