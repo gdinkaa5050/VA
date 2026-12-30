@@ -1,47 +1,17 @@
 -- =====================================================================
--- INTGUSER security check (Oracle on RDS)
+-- INTGUSER security check (Oracle on RDS) - TOAD VERSION
 --
 -- PART A: read-only checks. Run on PRODMIRROR first, then on PROD.
 -- PART B: changes. Commented out on purpose. Needs approval first.
 --
--- Run as the master/DBA account. In SQL Developer use F5 (Run Script).
--- Output is saved to a file named after the database and the time.
--- Do not kill sessions or change the password until Part A is saved.
+-- Log in with your own DBA account, not INTGUSER.
+-- Whole script:  F5 (Execute as Script)
+-- One query:     click inside it, then Ctrl+Enter
+-- Nothing is saved automatically. Save the results before you close
+-- Toad, kill any session or change the password.
 -- =====================================================================
 
-SET LINESIZE 250
-SET PAGESIZE 200
-SET TRIMSPOOL ON
-SET VERIFY OFF
-
-COLUMN spool_name   NEW_VALUE spool_name
-COLUMN username     FORMAT A20
-COLUMN osuser       FORMAT A25
-COLUMN machine      FORMAT A35
-COLUMN program      FORMAT A35
-COLUMN module       FORMAT A30
-COLUMN os_username  FORMAT A25
-COLUMN userhost     FORMAT A35
-COLUMN client_program_name FORMAT A35
-COLUMN action_name  FORMAT A20
-COLUMN object_name  FORMAT A30
-COLUMN event_timestamp FORMAT A32
-COLUMN grantee      FORMAT A25
-COLUMN granted_role FORMAT A30
-COLUMN privilege    FORMAT A35
-COLUMN owner        FORMAT A20
-COLUMN table_name   FORMAT A35
-COLUMN sql_text     FORMAT A100
-COLUMN name         FORMAT A25
-COLUMN value        FORMAT A30
-
 ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS';
-
-SELECT 'intguser_' || db_unique_name || '_'
-       || TO_CHAR(SYSDATE, 'YYYYMMDD_HH24MISS') || '.txt' AS spool_name
-FROM   v$database;
-
-SPOOL &spool_name
 
 -- =====================================================================
 -- PART A: READ-ONLY CHECKS
@@ -164,7 +134,6 @@ GROUP  BY object_type
 ORDER  BY object_type;
 
 PROMPT === Part A finished ===
-SPOOL OFF
 
 -- ALSO SAVE: the listener logs for both databases.
 -- AWS console > RDS > database > Logs & events > listener log files.
