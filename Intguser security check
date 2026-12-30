@@ -178,3 +178,25 @@ PROMPT === Part A finished ===
 --     method => 'IMMEDIATE');
 -- END;
 -- /
+
+
+
+
+
+
+
+###########
+-- Did this session change anything?
+SELECT n.name, s.value
+FROM   v$sesstat s
+JOIN   v$statname n ON n.statistic# = s.statistic#
+WHERE  s.sid = (SELECT sid FROM v$session
+                WHERE sid = 1270 AND serial# = 33541)
+AND    n.name IN ('user commits', 'redo size',
+                  'db block changes', 'execute count');
+
+-- Its current and previous SQL
+SELECT q.sql_id, q.last_active_time, q.sql_fulltext
+FROM   v$session s
+JOIN   v$sqlarea q ON q.sql_id IN (s.sql_id, s.prev_sql_id)
+WHERE  s.sid = 1270 AND s.serial# = 33541;
