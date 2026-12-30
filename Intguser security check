@@ -1,0 +1,211 @@
+-- =====================================================================
+-- INTGUSER security check (Oracle on RDS)
+--
+-- PART A: read-only checks. Run on PRODMIRROR first, then on PROD.
+-- PART B: changes. Commented out on purpose. Needs approval first.
+--
+-- Run as the master/DBA account. In SQL Developer use F5 (Run Script).
+-- Output is saved to a file named after the database and the time.
+-- Do not kill sessions or change the password until Part A is saved.
+-- =====================================================================
+
+SET LINESIZE 250
+SET PAGESIZE 200
+SET TRIMSPOOL ON
+SET VERIFY OFF
+
+COLUMN spool_name   NEW_VALUE spool_name
+COLUMN username     FORMAT A20
+COLUMN osuser       FORMAT A25
+COLUMN machine      FORMAT A35
+COLUMN program      FORMAT A35
+COLUMN module       FORMAT A30
+COLUMN os_username  FORMAT A25
+COLUMN userhost     FORMAT A35
+COLUMN client_program_name FORMAT A35
+COLUMN action_name  FORMAT A20
+COLUMN object_name  FORMAT A30
+COLUMN event_timestamp FORMAT A32
+COLUMN grantee      FORMAT A25
+COLUMN granted_role FORMAT A30
+COLUMN privilege    FORMAT A35
+COLUMN owner        FORMAT A20
+COLUMN table_name   FORMAT A35
+COLUMN sql_text     FORMAT A100
+COLUMN name         FORMAT A25
+COLUMN value        FORMAT A30
+
+ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS';
+
+SELECT 'intguser_' || db_unique_name || '_'
+       || TO_CHAR(SYSDATE, 'YYYYMMDD_HH24MISS') || '.txt' AS spool_name
+FROM   v$database;
+
+SPOOL &spool_name
+
+-- =====================================================================
+-- PART A: READ-ONLY CHECKS
+-- =====================================================================
+
+PROMPT === A1. Which database is this, and is it a replica? ===
+-- PRIMARY + READ WRITE     = PROD, or a separate copy
+-- PHYSICAL STANDBY         = true replica, make changes on PROD only
+SELECT name, db_unique_name, database_role, open_mode, SYSDATE AS checked_at
+FROM   v$database;
+
+SELECT banner FROM v$version;
+
+PROMPT === A2. Current INTGUSER sessions ===
+-- Expected: app server host, OS user root, JDBC program
+-- Suspicious: SQL Developer, Toad, SQL*Plus, or a personal OS user
+SELECT sid, serial#, username, osuser, machine, program, module,
+       status, logon_time, sql_id, prev_sql_id
+FROM   v$session
+WHERE  username = 'INTGUSER'
+ORDER  BY logon_time;
+
+PROMPT === A3. Anyone using a desktop tool, on any account ===
+-- Look for other service accounts being used by people
+SELECT username, osuser, machine, program, logon_time, status
+FROM   v$session
+WHERE  type = 'USER'
+AND    REGEXP_LIKE(program || ' ' || module,
+                   'sql ?developer|toad|sqlplus|dbeaver|datagrip|plsqldev', 'i')
+ORDER  BY username, osuser;
+
+PROMPT === A4. SQL run as INTGUSER from a desktop tool (still in memory) ===
+SELECT sql_id, module, executions, rows_processed, last_active_time,
+       SUBSTR(sql_text, 1, 300) AS sql_text
+FROM   v$sql
+WHERE  parsing_schema_name = 'INTGUSER'
+AND    REGEXP_LIKE(module,
+                   'sql ?developer|toad|sql\*plus|sqlplus|dbeaver|datagrip|pl/sql', 'i')
+ORDER  BY last_active_time DESC;
+
+PROMPT === A5. Is auditing on? ===
+SELECT name, value
+FROM   v$parameter
+WHERE  name IN ('audit_trail', 'audit_sys_operations');
+
+SELECT * FROM audit_unified_enabled_policies;
+
+PROMPT === A6. Unified audit, last 30 days: who used INTGUSER ===
+SELECT os_username, userhost, client_program_name, action_name,
+       COUNT(*) AS events,
+       MIN(event_timestamp) AS first_seen,
+       MAX(event_timestamp) AS last_seen
+FROM   unified_audit_trail
+WHERE  dbusername = 'INTGUSER'
+AND    event_timestamp > SYSTIMESTAMP - INTERVAL '30' DAY
+GROUP  BY os_username, userhost, client_program_name, action_name
+ORDER  BY os_username, userhost;
+
+PROMPT === A7. Unified audit detail, excluding the normal OS user (root) ===
+SELECT event_timestamp, os_username, userhost, client_program_name,
+       action_name, object_name, return_code
+FROM   unified_audit_trail
+WHERE  dbusername = 'INTGUSER'
+AND    NVL(os_username, 'unknown') <> 'root'
+AND    event_timestamp > SYSTIMESTAMP - INTERVAL '30' DAY
+ORDER  BY event_timestamp DESC;
+
+PROMPT === A8. Traditional audit trail, last 30 days ===
+SELECT os_username, userhost, action_name, returncode,
+       COUNT(*) AS events, MIN(timestamp) AS first_seen,
+       MAX(timestamp) AS last_seen
+FROM   dba_audit_trail
+WHERE  username = 'INTGUSER'
+AND    timestamp > SYSDATE - 30
+GROUP  BY os_username, userhost, action_name, returncode
+ORDER  BY last_seen DESC;
+
+PROMPT === A9. Account status, profile and last login ===
+SELECT username, account_status, profile, created, expiry_date, last_login
+FROM   dba_users
+WHERE  username = 'INTGUSER';
+
+PROMPT === A10. Password last changed (compare PROD with PRODMIRROR) ===
+-- If your version does not have this column, ignore the error
+SELECT username, password_change_date
+FROM   dba_users
+WHERE  username = 'INTGUSER';
+
+PROMPT === A11. System privileges, direct and through roles ===
+SELECT grantee, privilege, admin_option
+FROM   dba_sys_privs
+WHERE  grantee = 'INTGUSER'
+OR     grantee IN (SELECT granted_role
+                   FROM   dba_role_privs
+                   START  WITH grantee = 'INTGUSER'
+                   CONNECT BY PRIOR granted_role = grantee)
+ORDER  BY grantee, privilege;
+
+PROMPT === A12. Roles, including nested roles ===
+SELECT DISTINCT grantee, granted_role, admin_option
+FROM   dba_role_privs
+START  WITH grantee = 'INTGUSER'
+CONNECT BY PRIOR granted_role = grantee;
+
+PROMPT === A13. Object privileges, direct and through roles ===
+SELECT grantee, owner, table_name, privilege
+FROM   dba_tab_privs
+WHERE  grantee = 'INTGUSER'
+OR     grantee IN (SELECT granted_role
+                   FROM   dba_role_privs
+                   START  WITH grantee = 'INTGUSER'
+                   CONNECT BY PRIOR granted_role = grantee)
+ORDER  BY owner, table_name, privilege;
+
+PROMPT === A14. Objects INTGUSER owns (it has full control of these) ===
+SELECT object_type, COUNT(*) AS objects
+FROM   dba_objects
+WHERE  owner = 'INTGUSER'
+GROUP  BY object_type
+ORDER  BY object_type;
+
+PROMPT === Part A finished ===
+SPOOL OFF
+
+-- ALSO SAVE: the listener logs for both databases.
+-- AWS console > RDS > database > Logs & events > listener log files.
+-- Search for INTGUSER's non-root OS user, host names and SQL Developer.
+
+
+-- =====================================================================
+-- PART B: CHANGES. DO NOT RUN UNTIL APPROVED.
+-- Run on PROD if PRODMIRROR is a replica (see A1). If PRODMIRROR is a
+-- separate read-write copy, repeat on PRODMIRROR.
+-- Test in non-prod, then remove the leading "-- " to run a statement.
+-- =====================================================================
+
+-- B1. Audit INTGUSER whenever the OS user is not root.
+--     First confirm in A2 that root is the normal app OS user.
+--
+-- CREATE AUDIT POLICY intguser_nonapp
+--   ACTIONS ALL
+--   WHEN 'SYS_CONTEXT(''USERENV'',''OS_USER'') != ''root'''
+--   EVALUATE PER SESSION;
+--
+-- AUDIT POLICY intguser_nonapp BY intguser;
+--
+-- To undo:
+-- NOAUDIT POLICY intguser_nonapp BY intguser;
+-- DROP AUDIT POLICY intguser_nonapp;
+
+-- B2. Rotate the password. Do this only after the Mule config no longer
+--     shows it to developers, and with the Mule team ready to update.
+--     Never save the real password in this file.
+--
+-- ALTER USER intguser IDENTIFIED BY "<NEW_PASSWORD>";
+
+-- B3. End a leftover personal session after evidence is saved.
+--     Take SID and SERIAL# from A2 on the same database.
+--     Do not use this on the app server's sessions.
+--
+-- BEGIN
+--   rdsadmin.rdsadmin_util.kill(
+--     sid    => <SID>,
+--     serial => <SERIAL#>,
+--     method => 'IMMEDIATE');
+-- END;
+-- /
